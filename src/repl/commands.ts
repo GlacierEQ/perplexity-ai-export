@@ -1,71 +1,65 @@
+import { type Page } from '@playwright/test'
+import { errorBus } from '../utils/logging/error-bus.js'
 import { input, select, confirm } from '@inquirer/prompts'
 import { rmSync } from 'node:fs'
-import { sep } from 'node:path'
+import { dirname, resolve } from 'node:path'
 import { BrowserManager } from '../scraper/browser.js'
-import { CheckpointManager } from '../scraper/checkpoint-manager.js'
+import { CheckpointManager, type ConversationMeta } from '../scraper/checkpoint-manager.js'
 import { WorkerPool } from '../scraper/worker-pool.js'
 import { SearchOrchestrator } from '../search/search-orchestrator.js'
-import { logger } from '../utils/logger.js'
+import { RagOrchestrator } from '../ai/rag-orchestrator.js'
+import { type ChatMessage } from '../ai/ai-client.js'
+import { logger } from '../utils/logging/logger.js'
+import { errorMessageOf } from '../utils/extract-error-message.js'
+import { BaseAppError } from '../utils/errors.js'
+import { ok, err, from, type Result } from 'super-result'
 import { showHelp } from './help.js'
 import { LibraryDiscovery } from '../scraper/library-discovery.js'
-import { config } from '../utils/config.js'
+import { ApiDiagnosticsWriter } from '../utils/logging/api-diagnostics.js'
+import { type Config } from '../utils/config.js'
+
+export class ScraperError extends BaseAppError {}
+export class SearchError extends BaseAppError {}
+export class VectorizeError extends BaseAppError {}
+export class ValidationError extends BaseAppError {}
+export class ResetError extends BaseAppError {}
 
 export class CommandHandler {
-  static readonly ScraperError = class extends Error {
-    constructor(message: string) {
-      super(message)
-      this.name = 'ScraperError'
-    }
+  private readonly checkpointManager: CheckpointManager
+  private readonly searchOrchestrator: SearchOrchestrator
+  private readonly ragOrchestrator: RagOrchestrator
+  private readonly diagnosticsWriter: ApiDiagnosticsWriter
+
+  constructor(private readonly config: Config) {
+    this.checkpointManager = new CheckpointManager(config)
+    this.searchOrchestrator = new SearchOrchestrator(config)
+    this.ragOrchestrator = new RagOrchestrator(config)
+    this.diagnosticsWriter = new ApiDiagnosticsWriter(config)
   }
 
-  static readonly SearchError = class extends Error {
-    constructor(message: string) {
-      super(message)
-      this.name = 'SearchError'
+  private async ensureVectorSearchAvailable(mode: 'auto' | 'vector' | 'rag'): Promise<boolean> {
+    const result = await this.searchOrchestrator.validateVectorSearch()
+    if (result.ok) return true
+
+    const errorMessage = errorMessageOf(result.error)
+    errorBus.emitError(errorMessage)
+    if (mode === 'auto') {
+      logger.warn(
+        'LLM provider is not available (required for semantic features). Falling back to Exact Text search (ripgrep).'
+      )
+      return false
     }
-  }
-
-  static readonly VectorizeError = class extends Error {
-    constructor(message: string) {
-      super(message)
-      this.name = 'VectorizeError'
-    }
-  }
-
-  static readonly ValidationError = class extends Error {
-    constructor(message: string) {
-      super(message)
-      this.name = 'ValidationError'
-    }
-  }
-
-  static readonly ResetError = class extends Error {
-    constructor(message: string) {
-      super(message)
-      this.name = 'ResetError'
-    }
-  }
-
-  private progressCheckpointManager: CheckpointManager
-  private conversationSearchOrchestrator: SearchOrchestrator
-
-  constructor() {
-    this.progressCheckpointManager = new CheckpointManager()
-    this.conversationSearchOrchestrator = new SearchOrchestrator()
-  }
-
-  async handleStartLibraryExport(): Promise<void> {
-    try {
-      await this.executeFullScrapingFlow()
-    } catch (_error) {
-      logger.error('Scraper failed:', _error instanceof Error ? _error : String(_error))
-    }
+    logger.info(
+      'Ensure your configured LLM provider and embedding model are accessible, then run "vectorize".'
+    )
+    return false
   }
 
   async handleScraperWizard(): Promise<void> {
-    const progress = this.progressCheckpointManager.getProcessingProgress()
+    const progress = this.checkpointManager.getProcessingProgress()
+    const hasExistingProgress = progress.total > 0
 
-    if (progress.total > 0) {
+    if (hasExistingProgress) {
       await this.promptUserForCheckpointAction()
     }
 
@@ -73,43 +67,27 @@ export class CommandHandler {
   }
 
   async handleSearchWizard(): Promise<void> {
-    const searchQuery = await this.promptForSearchQuery()
-    let searchMode = (await this.promptForSearchMode()) as 'auto' | 'vector' | 'rg' | 'rag'
-    const ripgrepSearchOptions = {
-      pattern: searchQuery,
+    const query = await this.promptForSearchQuery()
+    const mode = await this.promptForSearchMode()
+
+    const ripgrepOptions = {
+      pattern: query,
       caseSensitive: false,
       wholeWord: false,
       regex: false,
     }
 
-    try {
-      if (searchMode === 'auto' || searchMode === 'vector' || searchMode === 'rag') {
-        try {
-          await this.conversationSearchOrchestrator.validateVectorSearch()
-        } catch (_error) {
-          if (searchMode === 'auto') {
-            logger.warn('Ollama is not available (required for semantic features). Falling back to Exact Text search (ripgrep).')
-            searchMode = 'rg'
-          } else {
-            const errorMessage = _error instanceof Error ? _error.message : String(_error)
-            logger.error(errorMessage)
-            logger.info('Start Ollama with the embedding model, then run "vectorize".')
-            return
-          }
-        }
-      }
+    const isSemanticMode = mode === 'auto' || mode === 'vector' || mode === 'rag'
+    if (isSemanticMode) {
+      const available = await this.ensureVectorSearchAvailable(mode)
+      if (!available) return
+    }
 
-      logger.info(`Searching for: "${searchQuery}" (mode: ${searchMode})\n`)
-
-      await this.conversationSearchOrchestrator.search(
-        searchQuery,
-        searchMode,
-        ripgrepSearchOptions
-      )
-    } catch (_error) {
-      if (_error instanceof Error) {
-        logger.error(_error.message)
-      }
+    logger.info(`Searching for: "${query}" (mode: ${mode})\n`)
+    const searchResult = await this.searchOrchestrator.search(query, mode, ripgrepOptions)
+    if (!searchResult.ok) {
+      const errorMessage = errorMessageOf(searchResult.error)
+      errorBus.emitError(errorMessage)
     }
   }
 
@@ -124,171 +102,254 @@ export class CommandHandler {
       return
     }
 
-    try {
-      await this.conversationSearchOrchestrator.validateVectorSearch()
-    } catch (_error) {
-      await this.handleVectorSearchValidationRetry(_error)
-      return
-    }
+    const available = await this.ensureVectorSearchAvailable('vector')
+    if (!available) return
 
-    await this.conversationSearchOrchestrator.vectorizeNow()
+    const result = await this.searchOrchestrator.vectorizeNow()
+    if (!result.ok) {
+      const errorMessage = errorMessageOf(result.error)
+      errorBus.emitError(errorMessage)
+    }
   }
 
   async handleDataReset(): Promise<void> {
-    const isUserCertainOfReset = await confirm({
+    const isCertainOfReset = await confirm({
       message:
         '⚠️  This will delete all stored checkpoints, authentication data, and vector index. Are you sure?',
       default: false,
     })
 
-    if (!isUserCertainOfReset) {
+    if (!isCertainOfReset) {
       logger.info('Reset cancelled.')
       return
     }
 
-    try {
-      this.wipeStorageDirectory()
-      this.progressCheckpointManager.resetCheckpoint()
-      logger.success('✅ Storage folder deleted. All progress has been reset.')
-    } catch (_error) {
-      const errorMessage = _error instanceof Error ? _error.message : String(_error)
-      throw new CommandHandler.ResetError(`Failed to reset: ${errorMessage}`)
+    const resetResult = await this.checkpointManager.resetCheckpoint()
+    if (!resetResult.ok) {
+      errorBus.emitError('Failed to reset', resetResult.error)
+      return
     }
+
+    this.wipeStorageDirectory()
+    logger.info('✅ Storage folder deleted. All progress has been reset.')
   }
 
   handleShowHelp(): void {
     showHelp()
   }
 
-  private async executeFullScrapingFlow(): Promise<void> {
-    const browserManager = new BrowserManager()
+  private async executeFullScrapingFlow(): Promise<Result<void, Error>> {
+    const browserManager = new BrowserManager(this.config)
 
-    try {
-      const activePage = await browserManager.launch()
+    const launchResult = await browserManager.launch()
+    if (!launchResult.ok) {
+      return err(new Error(`Failed to launch browser: ${errorMessageOf(launchResult.error)}`))
+    }
+    const activePage = launchResult.value
 
-      if (!this.progressCheckpointManager.isDiscoveryPhaseComplete()) {
-        await this.runDiscoveryPhase(activePage)
-      }
+    const isDiscoveryRequired = !this.checkpointManager.isDiscoveryPhaseComplete()
+    if (isDiscoveryRequired) {
+      await this.runDiscoveryPhase(activePage)
+    }
 
-      const pendingConversations = this.progressCheckpointManager.getPendingConversations()
+    const pendingConversations = this.checkpointManager.getPendingConversations()
+    const hasPendingConversations = pendingConversations.length > 0
 
-      if (pendingConversations.length === 0) {
-        logger.success('All conversations already processed!')
-        return
-      }
-
-      await this.runExtractionPhase(browserManager, pendingConversations)
-
-      logger.success('\n✨ Export complete!')
-    } catch (_error) {
-      throw new CommandHandler.ScraperError(
-        `Scraping failed: ${_error instanceof Error ? _error.message : String(_error)}`
-      )
-    } finally {
+    if (!hasPendingConversations) {
+      logger.info('All conversations already processed!')
       await browserManager.close()
+      return ok(undefined)
     }
+
+    await this.runExtractionPhase(browserManager, pendingConversations)
+
+    logger.info('\n✨ Export complete!')
+    logger.info(
+      '\nNote: If some conversations were missed or the format looks wrong, please check "debug/api-diagnostics.jsonl" and consider opening a GitHub issue with that file attached.'
+    )
+    await browserManager.close()
+    return ok(undefined)
   }
 
-  private async runDiscoveryPhase(page: any): Promise<void> {
+  private async runDiscoveryPhase(page: Page): Promise<void> {
     logger.info('\n=== Phase 1: Library Discovery ===\n')
-    const libraryDiscoveryTool = new LibraryDiscovery()
-    const discoveredConversations =
-      await libraryDiscoveryTool.discoverAllConversationsFromLibrary(page)
-    this.progressCheckpointManager.setDiscoveredConversations(discoveredConversations)
+    const discoveryTool = new LibraryDiscovery(this.diagnosticsWriter)
+    const discoveredResult = await discoveryTool.discoverAllConversationsFromLibrary(page)
+    if (!discoveredResult.ok) {
+      errorBus.emitError('Failed to discover conversations', discoveredResult.error)
+      return
+    }
+    const discoveredConversations = discoveredResult.value
+    const setResult =
+      await this.checkpointManager.setDiscoveredConversations(discoveredConversations)
+    if (!setResult.ok) {
+      errorBus.emitError('Failed to save discovered conversations', setResult.error)
+    }
   }
 
-  private async runExtractionPhase(browserManager: BrowserManager, pending: any[]): Promise<void> {
-    logger.info(`\n=== Phase 2: Parallel Extraction (${pending.length} pending) ===\n`)
+  private async runExtractionPhase(
+    browserManager: BrowserManager,
+    pendingConversations: ConversationMeta[]
+  ): Promise<void> {
+    logger.info(`\n=== Phase 2: Parallel Extraction (${pendingConversations.length} pending) ===\n`)
 
-    const activeBrowser = browserManager.browserInstance
+    const activeBrowser = browserManager.getBrowserInstance()
     if (!activeBrowser) {
-      throw new CommandHandler.ScraperError('Browser was not initialized')
+      errorBus.emitError('Browser was not initialized')
+      return
     }
 
-    const workerPool = new WorkerPool(this.progressCheckpointManager, activeBrowser)
-    await workerPool.initialize()
-    await workerPool.processConversations(pending)
+    const workerPool = new WorkerPool(this.config, this.checkpointManager, activeBrowser)
+    const initResult = await workerPool.initialize()
+    if (!initResult.ok) {
+      errorBus.emitError('Failed to initialize worker pool', initResult.error)
+      return
+    }
+
+    const processResult = await workerPool.processConversations(pendingConversations)
+    if (!processResult.ok) {
+      errorBus.emitError('Failed to process conversations', processResult.error)
+    }
+
     await workerPool.close()
   }
 
   private async promptUserForCheckpointAction(): Promise<void> {
-    const progress = this.progressCheckpointManager.getProcessingProgress()
+    const currentProgress = this.checkpointManager.getProcessingProgress()
 
-    const chosenAction = await select({
-      message: `Found checkpoint (${progress.processed}/${progress.total} processed). What do you want to do?`,
-      choices: [
-        { name: 'Resume from checkpoint', value: 'resume' },
-        { name: 'Restart from scratch', value: 'restart' },
-        { name: 'Cancel', value: 'cancel' },
-      ],
+    const actionChoices = [
+      { name: 'Resume (Continue processing known threads)', value: 'resume' },
+      { name: 'Sync (Re-scan library for new threads and updates)', value: 'update' },
+      { name: 'Start Over (Re-scan and re-process everything)', value: 'restart' },
+      { name: 'Cancel', value: 'cancel' },
+    ]
+
+    const selectedAction = await select({
+      message: `Found checkpoint (${currentProgress.processed}/${currentProgress.total} processed). What do you want to do?`,
+      choices: actionChoices,
     })
 
-    if (chosenAction === 'cancel') {
+    if (selectedAction === 'cancel') {
       logger.info('Start cancelled.')
       process.exit(0)
     }
 
-    if (chosenAction === 'restart') {
-      this.progressCheckpointManager.resetCheckpoint()
+    if (selectedAction === 'restart') {
+      await this.checkpointManager.resetCheckpoint()
+    } else if (selectedAction === 'update') {
+      await this.checkpointManager.prepareForUpdateRun()
     }
   }
 
   private async promptForSearchQuery(): Promise<string> {
     return input({
       message: 'Search query:',
-      validate: (inputValue) => (inputValue.trim().length === 0 ? 'Please enter a query.' : true),
+      validate: (value: string) => (value.trim().length === 0 ? 'Please enter a query.' : true),
     })
   }
 
-  private async promptForSearchMode(): Promise<string> {
+  private async promptForSearchMode(): Promise<'auto' | 'vector' | 'rg' | 'rag'> {
     return select({
       message: 'Search mode:',
       choices: [
         { name: 'Auto (semantic for long queries, exact for short)', value: 'auto' },
-        { name: 'Semantic (Ollama + Vectra)', value: 'vector' },
-        { name: 'RAG (Ask history with Ollama)', value: 'rag' },
+        { name: 'Semantic (LLM + Vectra)', value: 'vector' },
+        { name: 'RAG (Ask history with LLM)', value: 'rag' },
         { name: 'Exact text (ripgrep)', value: 'rg' },
       ],
       default: 'auto',
     })
   }
 
-  private async handleVectorSearchValidationRetry(error: unknown): Promise<void> {
-    const errorMessage = error instanceof Error ? error.message : String(error)
-    logger.error(errorMessage)
+  async handleChatWizard(): Promise<void> {
+    const available = await this.ensureVectorSearchAvailable('rag')
+    if (!available) return
 
-    const shouldRetry = await confirm({
-      message:
-        'Ollama validation failed. Start Ollama (with the embedding model) and retry vectorization?',
-      default: false,
-    })
+    logger.info('\n💬 History Chat Mode')
+    logger.info('Type your questions about your exported conversations.')
+    logger.info('Type "exit" or "quit" to return to the main menu.\n')
 
-    if (!shouldRetry) {
-      return
-    }
+    const history: ChatMessage[] = []
+    let isChatting = true
 
-    try {
-      await this.conversationSearchOrchestrator.validateVectorSearch()
-    } catch (err) {
-      const nestedErrorMessage = err instanceof Error ? err.message : String(err)
-      logger.error(nestedErrorMessage)
-      return
-    }
+    while (isChatting) {
+      const queryResult = await from<string>(
+        async () =>
+          await input({
+            message: 'chat>',
+            validate: (value) => (value.trim().length === 0 ? 'Please enter a message.' : true),
+          })
+      )
 
-    await this.conversationSearchOrchestrator.vectorizeNow()
-  }
+      if (!queryResult.ok) {
+        if (queryResult.error instanceof Error && queryResult.error.name === 'ExitPromptError') {
+          isChatting = false
+        } else {
+          const errorMessage = errorMessageOf(queryResult.error)
+          errorBus.emitError(errorMessage)
+        }
+        continue
+      }
 
-  private wipeStorageDirectory(): void {
-    const configuredAuthPath = config.authStoragePath
-    // Use path.sep instead of hardcoded '/'
-    const storageRootDirectory = configuredAuthPath ? configuredAuthPath.split(sep)[0] : '.storage'
-    try {
-      rmSync(storageRootDirectory!, { recursive: true, force: true })
-      logger.debug(`Deleted storage folder: ${storageRootDirectory}`)
-    } catch (_error) {
-      if ((_error as NodeJS.ErrnoException).code !== 'ENOENT') {
-        throw _error
+      const query = queryResult.value
+
+      if (query.toLowerCase() === 'exit' || query.toLowerCase() === 'quit') {
+        isChatting = false
+        continue
+      }
+
+      const chatResult = await this.ragOrchestrator.chat(query, history)
+      if (!chatResult.ok) {
+        const errorMessage = errorMessageOf(chatResult.error)
+        errorBus.emitError(errorMessage)
+        continue
+      }
+
+      const response = chatResult.value
+
+      logger.log('\nAssistant:\n')
+      logger.log(response.content)
+      logger.info(
+        `\nTokens: ${response.usage.totalTokens} (${response.usage.promptTokens} prompt + ${response.usage.completionTokens} completion)\n`
+      )
+
+      history.push({ role: 'user', content: query })
+      history.push({ role: 'assistant', content: response.content })
+
+      if (history.length > this.MAX_HISTORY_MESSAGES) {
+        history.splice(0, 2)
       }
     }
+  }
+
+  private readonly MAX_HISTORY_MESSAGES = 20
+
+  private wipeStorageDirectory(): void {
+    const authStoragePath = this.config.authStoragePath
+
+    const resolvedAuthPath = resolve(authStoragePath)
+    const storageRootDir = dirname(resolvedAuthPath)
+
+    if (!storageRootDir.endsWith('.storage')) {
+      errorBus.emitError(
+        `Refusing to delete unexpected path: ${storageRootDir}. Expected a path ending with '.storage'`
+      )
+      return
+    }
+
+    const rmResult = from(() => deleteStorageFolder(storageRootDir))
+    if (!rmResult.ok) {
+      const isNotFoundError = (rmResult.error as NodeJS.ErrnoException).code === 'ENOENT'
+      if (!isNotFoundError) {
+        errorBus.emitError('Failed to wipe storage directory', rmResult.error)
+      }
+    }
+  }
+}
+
+function deleteStorageFolder(storageRootDir: string): void {
+  if (storageRootDir) {
+    rmSync(storageRootDir, { recursive: true, force: true })
+    logger.debug(`Deleted storage folder: ${storageRootDir}`)
   }
 }

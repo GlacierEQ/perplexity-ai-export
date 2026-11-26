@@ -1,186 +1,198 @@
 import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { createInterface } from 'node:readline'
-import { config } from '../utils/config.js'
-import { logger } from '../utils/logger.js'
-import chalk from 'chalk'
+import { type Config } from '../utils/config.js'
+import { logger } from '../utils/logging/logger.js'
 import { rgPath } from '@vscode/ripgrep'
+import { BaseAppError } from '../utils/errors.js'
+import { z } from 'zod'
+import { createResult, ok, err, type Result } from 'super-result'
+import { ApiDiagnosticsWriter, zodErrorPaths } from '../utils/logging/api-diagnostics.js'
 
-export interface RgSearchOptions {
+// why: ripgrep emits this exact substring on stderr when the binary is missing or unreadable
+const RIPGREP_ENOENT_MESSAGE = 'No such file or directory'
+
+const RipgrepMatchJsonSchema = z.object({
+  type: z.literal('match'),
+  data: z.object({
+    path: z.object({ text: z.string() }),
+    line_number: z.number(),
+    lines: z.object({ text: z.string() }),
+  }),
+})
+
+export interface RipgrepSearchOptions {
   pattern: string
   caseSensitive?: boolean
   wholeWord?: boolean
   regex?: boolean
 }
 
-export interface RgMatch {
+export interface RipgrepMatch {
   path: string
   line: number
   text: string
 }
 
-export class RgSearch {
-  static readonly RgSearchError = class extends Error {
-    constructor(message: string) {
-      super(message)
-      this.name = 'RgSearchError'
+export class RipgrepSearchError extends BaseAppError {}
+export class RipgrepNotFoundError extends BaseAppError {}
+
+export class RipgrepSearch {
+  private readonly resultFactory = createResult<Error>((error: unknown) =>
+    error instanceof Error ? error : new Error(String(error))
+  )
+  private readonly config: Config
+  private readonly diagnosticsWriter: ApiDiagnosticsWriter
+
+  constructor(config: Config) {
+    this.config = config
+    this.diagnosticsWriter = new ApiDiagnosticsWriter(config)
+  }
+
+  async search(options: RipgrepSearchOptions): Promise<Result<void, Error>> {
+    const validationResult = this.validateSearchOptions(options)
+    if (!validationResult.ok) {
+      return validationResult
     }
+    return this.runRipgrep(options, { json: false }) as Promise<Result<void, Error>>
   }
 
-  static readonly RgNotFoundError = class extends Error {
-    constructor(message: string) {
-      super(message)
-      this.name = 'RgNotFoundError'
+  async captureSearchMatches(
+    options: RipgrepSearchOptions
+  ): Promise<Result<RipgrepMatch[], Error>> {
+    const validationResult = this.validateSearchOptions(options)
+    if (!validationResult.ok) {
+      return validationResult
     }
+    return this.runRipgrep(options, { json: true }) as Promise<Result<RipgrepMatch[], Error>>
   }
 
-  async search(options: RgSearchOptions): Promise<void> {
-    this.ensureExportDirectoryIsAccessible()
-    const ripgrepCommandArguments = this.constructRipgrepArguments(options)
-    await this.spawnRipgrepProcess(ripgrepCommandArguments)
+  private validateSearchOptions(options: RipgrepSearchOptions): Result<void, Error> {
+    if (!options.pattern || options.pattern.trim().length === 0) {
+      return err(new RipgrepSearchError('Search pattern must not be empty'))
+    }
+    return ok(undefined)
   }
 
-  async captureSearchMatches(options: RgSearchOptions): Promise<RgMatch[]> {
-    this.ensureExportDirectoryIsAccessible()
-    const args = this.constructRipgrepArguments(options)
-    const cleanArgs = args
-      .filter((a) => a !== '--color=always')
-      .concat(['--color=never', '--json', '--max-filesize', '1M', '--no-binary'])
+  private async runRipgrep(
+    options: RipgrepSearchOptions,
+    { json }: { json: boolean }
+  ): Promise<Result<void | RipgrepMatch[], Error>> {
+    const checkResult = this.resultFactory.from(() => ensureExportDirExists(this.config.exportDir))
+    if (!checkResult.ok) return checkResult
 
-    return new Promise((resolve, reject) => {
-      const MAX_MATCHES_PER_KEYWORD = 100
-      const TIMEOUT_MS = 30000
-      const matches: RgMatch[] = []
-      const rg = spawn(rgPath, cleanArgs, { cwd: config.exportDir })
+    const MAX_MATCHES = 100
+    const TIMEOUT_MS = 15000
+    const args = this.buildArgs(options, json)
+
+    return new Promise<Result<void | RipgrepMatch[], Error>>((resolve) => {
+      const matches: RipgrepMatch[] = []
+      let hasOutput = false
+
+      const child = spawn(rgPath, args, {
+        cwd: this.config.exportDir,
+        shell: false,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
 
       const timeout = setTimeout(() => {
-        logger.warn(
-          `Ripgrep search for "${options.pattern}" timed out after ${TIMEOUT_MS / 1000}s. Killing process.`
-        )
-        rg.kill('SIGKILL')
+        logger.warn(`Ripgrep search timed out after ${TIMEOUT_MS / 1000}s. Killing process.`)
+        child.kill('SIGKILL')
       }, TIMEOUT_MS)
-
-      const rl = createInterface({
-        input: rg.stdout,
-        terminal: false,
-      })
-
-      rl.on('line', (line) => {
-        if (matches.length >= MAX_MATCHES_PER_KEYWORD) {
-          rg.kill()
-          return
-        }
-
-        try {
-          const parsed = JSON.parse(line)
-          if (parsed.type === 'match') {
-            matches.push({
-              path: parsed.data.path.text,
-              line: parsed.data.line_number,
-              text: parsed.data.lines.text,
-            })
+      if (json) {
+        const rl = createInterface({ input: child.stdout, terminal: false })
+        rl.on('line', (line) => {
+          if (matches.length >= MAX_MATCHES) {
+            child.kill()
+            return
           }
-        } catch (_err) {
-          /* ignore */
-        }
-      })
-
-      rg.stderr.on('data', () => {})
-
-      rg.on('error', (err) => {
+          const parsed = RipgrepMatchJsonSchema.safeParse(JSON.parse(line))
+          if (parsed.success && parsed.data.type === 'match') {
+            matches.push({
+              path: parsed.data.data.path.text,
+              line: parsed.data.data.line_number,
+              text: parsed.data.data.lines.text,
+            })
+          } else {
+            const paths = parsed.success ? undefined : zodErrorPaths(parsed)
+            this.diagnosticsWriter.writeFailure({
+              url: 'rg://search-line',
+              errorType: 'zod_error',
+              zodErrorDetails: paths,
+            })
+            logger.debug(`Failed to parse ripgrep JSON line`)
+          }
+        })
+        child.on('close', () => rl.close())
+        child.on('error', () => rl.close())
+      } else {
+        child.stdout.on('data', (data) => {
+          hasOutput = true
+          process.stdout.write(data)
+        })
+        child.stderr.on('data', (data) => {
+          const errorMessage = data.toString()
+          if (!errorMessage.includes(RIPGREP_ENOENT_MESSAGE)) {
+            process.stderr.write(errorMessage)
+          }
+        })
+      }
+      child.on('error', (error) => {
         clearTimeout(timeout)
-        rl.close()
-        reject(err)
+        const isMissing = error.message.includes('ENOENT')
+        resolve(
+          err(
+            isMissing
+              ? new RipgrepNotFoundError(this.getRipgrepInstallationInstructions())
+              : new RipgrepSearchError(`Search failed: ${error.message}`)
+          )
+        )
       })
-
-      rg.on('close', (code) => {
+      child.on('close', (code) => {
         clearTimeout(timeout)
-        rl.close()
-        if (code === 0 || code === 1 || code === null || rg.killed) {
-          resolve(matches)
+        const isSuccess = code === 0 || code === 1 || child.killed
+        if (isSuccess) {
+          if (!json && code === 1 && !hasOutput) {
+            logger.info('No results found.')
+          }
+          resolve(ok(json ? matches : undefined))
         } else {
-          reject(new RgSearch.RgSearchError(`ripgrep exited with code ${code}`))
+          resolve(err(new RipgrepSearchError(`ripgrep exited with code ${code}`)))
         }
       })
     })
   }
 
-  private ensureExportDirectoryIsAccessible(): void {
-    if (!existsSync(config.exportDir)) {
-      throw new RgSearch.RgSearchError(
-        'No exports directory found. Please run the "start" command first to export your history.'
-      )
-    }
-  }
-
-  private constructRipgrepArguments(options: RgSearchOptions): string[] {
-    const argumentsList: string[] = [
-      '--color=always',
+  private buildArgs(options: RipgrepSearchOptions, json: boolean): string[] {
+    const args = [
+      '--color=' + (json ? 'never' : 'always'),
       '--heading',
       '--line-number',
       '--no-messages',
       '--column',
       '--smart-case',
+      '--no-ignore',
     ]
 
     if (options.caseSensitive) {
-      argumentsList.push('--case-sensitive')
+      args.push('--case-sensitive')
     }
-
     if (options.wholeWord) {
-      argumentsList.push('--word-regexp')
+      args.push('--word-regexp')
     }
-
     if (options.regex) {
-      argumentsList.push('--regexp', options.pattern)
+      args.push('--regexp', options.pattern)
     } else {
-      argumentsList.push('--fixed-strings', options.pattern)
+      args.push('--fixed-strings', options.pattern)
     }
 
-    argumentsList.push('--type', 'markdown')
-    return argumentsList
-  }
+    args.push('--type', 'markdown')
 
-  private spawnRipgrepProcess(args: string[]): Promise<void> {
-    return new Promise((resolve, reject) => {
-      const ripgrepProcess = spawn(rgPath, args, {
-        cwd: config.exportDir,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      })
+    if (json) {
+      args.push('--json', '--max-filesize', '1M', '--no-binary')
+    }
 
-      let matchedResultsFound = false
-
-      ripgrepProcess.stdout.on('data', (data) => {
-        matchedResultsFound = true
-        process.stdout.write(data)
-      })
-
-      ripgrepProcess.stderr.on('data', (data) => {
-        const errorText = data.toString()
-        if (!errorText.includes('No such file or directory')) {
-          process.stderr.write(chalk.red(data))
-        }
-      })
-
-      ripgrepProcess.on('error', (error) => {
-        if (error.message.includes('ENOENT')) {
-          reject(new RgSearch.RgNotFoundError(this.getRipgrepInstallationInstructions()))
-        } else {
-          reject(new RgSearch.RgSearchError(`Search failed: ${error.message}`))
-        }
-      })
-
-      ripgrepProcess.on('close', (exitCode) => {
-        if (exitCode === 0 || exitCode === 1) {
-          if (!matchedResultsFound && exitCode === 1) {
-            logger.info('No results found.')
-          }
-          resolve()
-        } else {
-          reject(new RgSearch.RgSearchError(`ripgrep exited with code ${exitCode}`))
-        }
-      })
-    })
+    return args
   }
 
   private getRipgrepInstallationInstructions(): string {
@@ -189,4 +201,15 @@ export class RgSearch {
       'Please ensure the application was installed correctly.'
     )
   }
+}
+
+function ensureExportDirExists(exportDir: string): Result<void, Error> {
+  if (!existsSync(exportDir)) {
+    return err(
+      new RipgrepSearchError(
+        'No exports directory found. Please run the "start" command first to export your history.'
+      )
+    )
+  }
+  return ok(undefined)
 }

@@ -1,384 +1,273 @@
-import type { Browser, BrowserContext } from '@playwright/test'
-import { existsSync, readFileSync, statSync } from 'node:fs'
-import { logger } from '../utils/logger.js'
-import { config } from '../utils/config.js'
-import { ConversationExtractor, type ExtractedConversation } from './conversation-extractor.js'
-import { FileWriter } from '../export/file-writer.js'
-import type { CheckpointManager, ConversationMetadata } from './checkpoint-manager.js'
+import { errorBus } from '../utils/logging/error-bus.js'
+import { type Browser, type BrowserContext } from '@playwright/test'
+import {
+  ConversationExtractor,
+  type ExtractedConversation,
+  NoDataError,
+  ExtractionError,
+} from './conversation-extractor.js'
+import { CheckpointManager, type ConversationMeta } from './checkpoint-manager.js'
+import { logger } from '../utils/logging/logger.js'
+import { type Config } from '../utils/config.js'
+import { isTypedError, BaseAppError } from '../utils/errors.js'
+import { join } from 'node:path'
+import { writeFileSync, existsSync, mkdirSync, statSync } from 'node:fs'
+import { slugify, safeLog } from '../utils/shell-safety.js'
+import { ok, err, from, createResult, type Result } from 'super-result'
+import { errorMessageOf } from '../utils/extract-error-message.js'
+import { RateLimiter } from './rate-limiter.js'
 
-interface Worker {
+export class ContextRefreshError extends BaseAppError {}
+type ContextRefreshErrorInstance = InstanceType<typeof ContextRefreshError>
+
+const MAX_RETRIES = 2
+const POLLING_INTERVAL_MS = 100
+
+interface ExtractionWorker {
   id: number
   extractor: ConversationExtractor
   isBusy: boolean
 }
 
-interface ProcessingStats {
-  total: number
-  succeeded: number
-  failed: number
-  skipped: number
-  failures: Array<{ url: string; title: string; reason: string }>
-}
-
-function loadPersistedAuthenticationState(): any | null {
-  const authenticationStoragePath = config.authStoragePath
-  if (!existsSync(authenticationStoragePath)) return null
-  try {
-    const fileStats = statSync(authenticationStoragePath)
-    const fileAgeInMilliseconds = Date.now() - fileStats.mtimeMs
-    const twentyFourHoursInMilliseconds = 24 * 60 * 60 * 1000
-    if (fileAgeInMilliseconds >= twentyFourHoursInMilliseconds) return null
-    return JSON.parse(readFileSync(authenticationStoragePath, 'utf-8'))
-  } catch (_error) {
-    return null
-  }
+interface QueueItem {
+  meta: ConversationMeta
+  attempts: number
 }
 
 export class WorkerPool {
-  static readonly InitializationError = class extends Error {
-    constructor(message: string) {
-      super(message)
-      this.name = 'WorkerInitializationError'
-    }
-  }
-
-  static readonly ProcessingError = class extends Error {
-    constructor(message: string) {
-      super(message)
-      this.name = 'WorkerProcessingError'
-    }
-  }
-
-  static readonly FileValidationError = class extends Error {
-    constructor(message: string) {
-      super(message)
-      this.name = 'FileValidationError'
-    }
-  }
-
-  static readonly ExtractionError = class extends Error {
-    constructor(message: string) {
-      super(message)
-      this.name = 'ExtractionError'
-    }
-  }
-
-  private activeWorkers: Worker[] = []
-  private readonly conversationFileWriter: FileWriter
-  private readonly progressCheckpointManager: CheckpointManager
-  private processingStats: ProcessingStats
+  private readonly workers: ExtractionWorker[] = []
   private sharedBrowserContext: BrowserContext | null = null
-  private contextRecreationLock: Promise<void> | null = null
-  private browserInstance: Browser
+  private isRefreshing = false
+  private readonly rateLimiter: RateLimiter
+  private readonly resultFactory = createResult<Error>((error: unknown) =>
+    error instanceof Error ? error : new Error(String(error))
+  )
 
-  constructor(checkpointManager: CheckpointManager, browser: Browser) {
-    this.conversationFileWriter = new FileWriter()
-    this.progressCheckpointManager = checkpointManager
-    this.processingStats = this.createInitialStats()
-    this.browserInstance = browser
+  constructor(
+    private readonly config: Config,
+    private readonly checkpointManager: CheckpointManager,
+    private readonly browser: Browser
+  ) {
+    this.rateLimiter = new RateLimiter(this.config.extractionConcurrency)
   }
 
-  async initialize(): Promise<void> {
-    logger.info(`Initializing worker pool with ${config.parallelWorkers} workers...`)
+  async initialize(): Promise<Result<void, ContextRefreshErrorInstance>> {
+    return this.resultFactory.from(async () => await this.createWorkers())
+  }
 
-    try {
-      await this.recreateSharedBrowserContext()
+  private async createWorkers(): Promise<void> {
+    this.sharedBrowserContext = await this.browser.newContext({
+      storageState: this.config.authStoragePath,
+    })
+    for (let i = 0; i < this.config.parallelWorkers; i++) {
+      this.workers.push({
+        id: i,
+        extractor: new ConversationExtractor(this.config, this.sharedBrowserContext),
+        isBusy: false,
+      })
+    }
+  }
 
-      for (let i = 0; i < config.parallelWorkers; i++) {
-        const worker = await this.createNewWorker(i + 1)
-        this.activeWorkers.push(worker)
+  async processConversations(
+    conversationsToProcess: ConversationMeta[]
+  ): Promise<Result<void, ContextRefreshErrorInstance>> {
+    const queue: QueueItem[] = conversationsToProcess.map((meta) => ({ meta, attempts: 0 }))
+    const activeTasks: Promise<Result<void, ContextRefreshErrorInstance>>[] = []
+
+    while (queue.length > 0 || activeTasks.length > 0) {
+      const worker = this.workers.find((w) => !w.isBusy)
+
+      if (worker && queue.length > 0) {
+        const item = queue.shift()!
+        worker.isBusy = true
+
+        const task = this.runExtraction(worker, item, queue)
+        activeTasks.push(task)
+
+        try {
+          await task
+        } finally {
+          worker.isBusy = false
+          activeTasks.splice(activeTasks.indexOf(task), 1)
+        }
+      } else {
+        await new Promise((resolve) => setTimeout(resolve, POLLING_INTERVAL_MS))
       }
-    } catch (_error) {
-      const errorMessage = _error instanceof Error ? _error.message : String(_error)
-      throw new WorkerPool.InitializationError(`Failed to initialize workers: ${errorMessage}`)
     }
 
-    logger.success(`Worker pool ready with ${this.activeWorkers.length} workers`)
-  }
-
-  async processConversations(conversations: ConversationMetadata[]): Promise<void> {
-    this.resetProcessingStats(conversations.length)
-    logger.info(`Processing ${conversations.length} conversations in parallel...`)
-
-    const conversationQueue = [...conversations]
-    const workerLoops = this.activeWorkers.map((worker) =>
-      this.runWorkerTaskLoop(worker, conversationQueue)
-    )
-
-    await Promise.all(workerLoops)
-    this.displayProcessingSummary()
+    const failedCount =
+      conversationsToProcess.length - this.checkpointManager.getProcessingProgress().processed
+    if (failedCount > 0) {
+      logger.warn(`${failedCount} conversation(s) failed and will be retried on next run.`)
+    }
+    return ok(undefined)
   }
 
   async close(): Promise<void> {
-    if (this.sharedBrowserContext) {
-      await this.sharedBrowserContext.close()
+    // best-effort teardown; if the context is already gone, Playwright throws and we ignore.
+    const closeResult = await from(async () => {
+      await this.sharedBrowserContext?.close()
+    })
+    if (!closeResult.ok) {
+      logger.debug('close: sharedBrowserContext.close failed', errorMessageOf(closeResult.error))
     }
-    logger.info('Worker pool closed')
+    this.sharedBrowserContext = null
   }
 
-  private async recreateSharedBrowserContext(): Promise<void> {
-    if (this.contextRecreationLock) {
-      await this.contextRecreationLock
+  private async runExtraction(
+    worker: ExtractionWorker,
+    item: QueueItem,
+    queue: QueueItem[]
+  ): Promise<Result<void, ContextRefreshErrorInstance>> {
+    await this.rateLimiter.acquire()
+    try {
+      const extractResult = await worker.extractor.extract(item.meta.url, item.meta.id)
+      if (!extractResult.ok) {
+        await this.handleFailure(worker, item, queue, extractResult.error)
+        return err(new ContextRefreshError('Extraction failed'))
+      }
+      await this.handleSuccess(worker, item.meta, extractResult)
+    } finally {
+      this.rateLimiter.release()
+    }
+    return ok(undefined)
+  }
+
+  private async handleSuccess(
+    worker: ExtractionWorker,
+    meta: ConversationMeta,
+    result: Result<ExtractedConversation, unknown>
+  ): Promise<void> {
+    const existingHash = this.checkpointManager.getContentHash(meta.id)
+
+    if (!result.ok) {
+      errorBus.emitError('Extraction returned error', result.error)
       return
     }
 
-    let resolveContextLock: () => void
-    this.contextRecreationLock = new Promise<void>((resolve) => {
-      resolveContextLock = resolve
-    })
+    const conversation = result.value
 
-    try {
-      if (this.sharedBrowserContext) {
-        await this.sharedBrowserContext.close().catch(() => {})
-      }
-
-      const authenticationState = loadPersistedAuthenticationState()
-      this.sharedBrowserContext = authenticationState
-        ? await this.browserInstance.newContext({ storageState: authenticationState })
-        : await this.browserInstance.newContext()
-
-      logger.info('Shared browser context recreated')
-    } finally {
-      resolveContextLock!()
-      this.contextRecreationLock = null
-    }
-  }
-
-  private async createNewWorker(workerId: number): Promise<Worker> {
-    if (!this.sharedBrowserContext) {
-      throw new WorkerPool.InitializationError('Shared context not initialized')
-    }
-
-    const conversationExtractor = new ConversationExtractor(this.sharedBrowserContext)
-
-    return {
-      id: workerId,
-      extractor: conversationExtractor,
-      isBusy: false,
-    }
-  }
-
-  private createInitialStats(): ProcessingStats {
-    return {
-      total: 0,
-      succeeded: 0,
-      failed: 0,
-      skipped: 0,
-      failures: [],
-    }
-  }
-
-  private resetProcessingStats(totalCount: number): void {
-    this.processingStats = {
-      total: totalCount,
-      succeeded: 0,
-      failed: 0,
-      skipped: 0,
-      failures: [],
-    }
-  }
-
-  private async runWorkerTaskLoop(worker: Worker, queue: ConversationMetadata[]): Promise<void> {
-    while (queue.length > 0) {
-      const conversation = queue.shift()
-      if (!conversation) break
-
-      await this.processSingleConversation(worker, conversation)
-    }
-    logger.debug(`Worker ${worker.id} finished (queue empty)`)
-  }
-
-  private async processSingleConversation(
-    worker: Worker,
-    conversation: ConversationMetadata
-  ): Promise<void> {
-    worker.isBusy = true
-
-    try {
-      await this.introduceRandomAntiScrapingDelay()
-      this.logConversationProcessingStart(worker, conversation)
-
-      let extractedData: ExtractedConversation | null = null
-      let hasAttemptedContextRecreation = false
-
-      while (true) {
-        try {
-          extractedData = await worker.extractor.extract(conversation.url)
-          break
-        } catch (_error) {
-          const isDeadContext = this.checkIfErrorIsDueToDeadContext(_error)
-          if (isDeadContext && !hasAttemptedContextRecreation) {
-            logger.warn(`Worker ${worker.id}: context error, attempting to recreate...`)
-            await this.recreateSharedBrowserContext()
-            worker.extractor = new ConversationExtractor(this.sharedBrowserContext!)
-            hasAttemptedContextRecreation = true
-          } else {
-            throw _error
-          }
-        }
-      }
-
-      if (!extractedData) {
-        this.handleConversationSkipped(
-          worker,
-          conversation,
-          'No extractable content (empty thread or auth issue)'
-        )
+    if (existingHash && existingHash === conversation.contentHash) {
+      const markResult = await this.checkpointManager.markAsProcessed(meta.id)
+      if (!markResult.ok) errorBus.emitError('Failed to mark as processed', markResult.error)
+      const { processed, total } = this.checkpointManager.getProcessingProgress()
+      const progressLabel = `[${processed}/${total}]`
+      logger.info(`${progressLabel} Up to date: ${safeLog(conversation.title)} (skipped write)`)
+    } else {
+      const writeResult = await this.writeConversationAsMarkdown(result)
+      if (!writeResult.ok) {
+        errorBus.emitError('Failed to write conversation', writeResult.error)
         return
       }
-
-      const savedFilePath = this.conversationFileWriter.write(extractedData)
-      await this.verifySavedMarkdownFile(savedFilePath, extractedData)
-
-      this.logConversationProcessingSuccess(worker, savedFilePath)
-      this.processingStats.succeeded++
-      this.progressCheckpointManager.markProcessed(conversation.url)
-    } catch (_error) {
-      this.handleConversationProcessingError(worker, conversation, _error)
-    } finally {
-      worker.isBusy = false
+      const markResult = await this.checkpointManager.markAsProcessed(
+        meta.id,
+        conversation.contentHash
+      )
+      if (!markResult.ok) errorBus.emitError('Failed to mark as processed', markResult.error)
+      const { processed, total } = this.checkpointManager.getProcessingProgress()
+      const progressLabel = `[${processed}/${total}]`
+      logger.info(`${progressLabel} Processed: ${safeLog(conversation.title)}`)
     }
+
+    worker.extractor.recoverTimeout()
   }
 
-  private checkIfErrorIsDueToDeadContext(error: unknown): boolean {
-    const errorMessage = error instanceof Error ? error.message : String(error)
-    return (
-      errorMessage.includes('Target page, context or browser has been closed') ||
-      errorMessage.includes('Failed to open a new tab') ||
-      errorMessage.includes('Protocol error') ||
-      errorMessage.includes('browserContext.newPage')
-    )
-  }
+  private async writeConversationAsMarkdown(
+    conversation: Result<ExtractedConversation, unknown>
+  ): Promise<Result<void, ContextRefreshErrorInstance>> {
+    if (!conversation.ok) return err(new ContextRefreshError('Missing conversation'))
 
-  private async introduceRandomAntiScrapingDelay(): Promise<void> {
-    const baseDelayInMs = 1000
-    const randomJitterInMs = Math.random() * 2000
-    await new Promise((resolve) => setTimeout(resolve, baseDelayInMs + randomJitterInMs))
-  }
+    const data = conversation.value as ExtractedConversation
+    const outputDir = this.config.exportDir
+    const safeSpaceName = slugify(data.spaceName)
+    const spaceSpecificDirectory = join(outputDir, safeSpaceName)
 
-  private logConversationProcessingStart(worker: Worker, conversation: ConversationMetadata): void {
-    const truncatedTitle = conversation.title.substring(0, 80)
-    logger.info(`Worker ${worker.id} → ${truncatedTitle} (${conversation.url})`)
-  }
-
-  private logConversationProcessingSuccess(worker: Worker, filepath: string): void {
-    logger.success(`Worker ${worker.id} saved: ${filepath}`)
-  }
-
-  private async verifySavedMarkdownFile(
-    filepath: string,
-    extracted: ExtractedConversation
-  ): Promise<void> {
-    const validationErrorMessage = this.performFileIntegrityChecks(filepath, extracted)
-    if (validationErrorMessage) {
-      throw new WorkerPool.FileValidationError(validationErrorMessage)
-    }
-  }
-
-  private performFileIntegrityChecks(
-    filepath: string,
-    extracted: ExtractedConversation
-  ): string | null {
-    try {
-      if (!existsSync(filepath)) {
-        return 'File not found after write'
+    return from(async () => {
+      if (!existsSync(spaceSpecificDirectory)) {
+        mkdirSync(spaceSpecificDirectory, { recursive: true })
       }
 
-      const fileStats = statSync(filepath)
-      if (fileStats.size === 0) {
-        return 'File is empty'
+      const fileName = `${data.safeFilename}.md`
+      const destinationFilePath = join(spaceSpecificDirectory, fileName)
+
+      const headerTitle = `# ${data.title}\n\n`
+      const metadataBlock =
+        `**Space:** ${data.spaceName}  \n` +
+        `**ID:** ${data.id}  \n` +
+        `**Date:** ${data.timestamp.toISOString()}  \n\n`
+      const content = headerTitle + metadataBlock + data.content
+
+      const tmpPath = `${destinationFilePath}.tmp`
+      writeFileSync(tmpPath, content, 'utf-8')
+
+      const fs = await import('node:fs')
+      fs.renameSync(tmpPath, destinationFilePath)
+
+      if (!existsSync(destinationFilePath) || statSync(destinationFilePath).size === 0) {
+        throw new ContextRefreshError(`Exported file is missing or empty: ${destinationFilePath}`)
       }
-
-      if (fileStats.size < 50) {
-        return `File too small (${fileStats.size} bytes)`
-      }
-
-      const fileContent = readFileSync(filepath, 'utf-8')
-
-      if (!fileContent.includes('##')) {
-        return 'Missing question headers (##)'
-      }
-
-      if (!fileContent.includes('---')) {
-        return 'Missing separators (---)'
-      }
-
-      if (!fileContent.includes(`# ${extracted.title}`)) {
-        return 'Title not found in file content'
-      }
-
-      return null
-    } catch (_error) {
-      const errorMessage = _error instanceof Error ? _error.message : String(_error)
-      return `Validation exception: ${errorMessage}`
-    }
-  }
-
-  private handleConversationSkipped(
-    worker: Worker,
-    conversation: ConversationMetadata,
-    reason: string
-  ): void {
-    logger.warn(`Worker ${worker.id} skipped: ${conversation.title} (${reason})`)
-    this.processingStats.skipped++
-    this.processingStats.failures.push({
-      url: conversation.url,
-      title: conversation.title,
-      reason,
     })
   }
 
-  private handleConversationProcessingError(
-    worker: Worker,
-    conversation: ConversationMetadata,
+  private async handleFailure(
+    worker: ExtractionWorker,
+    item: QueueItem,
+    queue: QueueItem[],
     error: unknown
-  ): void {
-    const errorMessage = error instanceof Error ? error.message : String(error)
-    logger.error(`Worker ${worker.id} failed for ${conversation.title}`)
-    logger.error(`  URL: ${conversation.url}`)
-    logger.error(`  Error: ${errorMessage}`)
+  ): Promise<void> {
+    const isTimeout = isTypedError(error, NoDataError)
+    const isContextLost = isTypedError(error, ExtractionError)
 
-    this.processingStats.failed++
-    this.processingStats.failures.push({
-      url: conversation.url,
-      title: conversation.title,
-      reason: errorMessage,
+    if (isTimeout) worker.extractor.recoverTimeout()
+
+    if (isContextLost) {
+      logger.warn('Browser context lost. Refreshing worker context...')
+      await this.refreshContext()
+    }
+
+    if (item.attempts < MAX_RETRIES) {
+      item.attempts++
+      logger.warn(`Retrying ${item.meta.url} (attempt ${item.attempts}/${MAX_RETRIES})...`)
+      await new Promise((resolve) => setTimeout(resolve, 500 * item.attempts))
+      queue.push(item)
+      return
+    }
+
+    errorBus.emitError(`Failed to process ${item.meta.url} after ${MAX_RETRIES} retries`, error, {
+      url: item.meta.url,
+      attempts: item.attempts,
+      conversationId: item.meta.id,
     })
   }
 
-  private displayProcessingSummary(): void {
-    const horizontalLine = '='.repeat(70)
-    logger.info(`\n${horizontalLine}`)
-    logger.info('📊 EXPORT SUMMARY')
-    logger.info(horizontalLine)
-
-    logger.info(`Total conversations: ${this.processingStats.total}`)
-    logger.success(`✓ Successfully exported: ${this.processingStats.succeeded}`)
-
-    if (this.processingStats.skipped > 0) {
-      logger.warn(`⚠ Skipped (no extractable content): ${this.processingStats.skipped}`)
+  private async refreshContext(): Promise<void> {
+    if (this.isRefreshing) return
+    this.isRefreshing = true
+    const result = await this.replaceBrowserContext()
+    if (!result.ok) {
+      errorBus.emitError('Failed to refresh worker context', result.error)
     }
+    this.isRefreshing = false
+  }
 
-    if (this.processingStats.failed > 0) {
-      logger.error(`✗ Failed: ${this.processingStats.failed}`)
-    }
-
-    if (this.processingStats.failures.length > 0) {
-      logger.info('\n❌ Failed / Skipped Conversations:')
-      logger.info('-'.repeat(70))
-      for (const failure of this.processingStats.failures) {
-        logger.error(`\n  ${failure.title}`)
-        logger.error(`    URL: ${failure.url}`)
-        logger.error(`    Reason: ${failure.reason}`)
+  private async replaceBrowserContext(): Promise<Result<void, ContextRefreshErrorInstance>> {
+    return this.resultFactory.from(async () => {
+      // best-effort close before re-creating; a stale context is what we are refreshing away.
+      const closeResult = await from(async () => {
+        await this.sharedBrowserContext?.close()
+      })
+      if (!closeResult.ok) {
+        logger.debug(
+          'refreshContext: sharedBrowserContext.close failed',
+          errorMessageOf(closeResult.error)
+        )
       }
-      logger.info()
-    }
-
-    logger.info(`${horizontalLine}\n`)
-
-    if (this.processingStats.failed > 0 || this.processingStats.skipped > 0) {
-      logger.info('💡 Failed/skipped conversations were NOT marked as processed.')
-      logger.info('   You can rerun the scraper to retry them.')
-    }
+      this.sharedBrowserContext = await this.browser.newContext({
+        storageState: this.config.authStoragePath,
+      })
+      for (const worker of this.workers) {
+        worker.extractor = new ConversationExtractor(this.config, this.sharedBrowserContext)
+      }
+    })
   }
 }

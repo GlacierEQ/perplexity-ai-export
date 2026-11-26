@@ -1,10 +1,19 @@
-import { describe, it, expect, beforeAll, afterEach, afterAll, vi } from 'vitest'
-import { setupServer } from 'msw/node'
-import { http, HttpResponse } from 'msw'
+import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { RagOrchestrator } from '../../src/ai/rag-orchestrator.js'
-import { config } from '../../src/utils/config.js'
 import { VectorStore } from '../../src/search/vector-store.js'
-import { RgSearch } from '../../src/search/rg-search.js'
+import { RipgrepSearch } from '../../src/search/rg-search.js'
+import { logger } from '../../src/utils/logging/logger.js'
+import { AiClient } from '../../src/ai/ai-client.js'
+import { ok } from 'super-result'
+
+const mockConfig = {
+  ollamaUrl: 'http://localhost:11434',
+  ollamaModel: 'llama3.1',
+  ollamaEmbedModel: 'nomic-embed-text',
+  aiProvider: 'ollama' as const,
+  aiEmbedProvider: 'ollama' as const,
+  debug: false,
+}
 
 const mockSearchOutcome = [
   {
@@ -18,55 +27,45 @@ const mockSearchOutcome = [
   },
 ]
 
-const mswServer = setupServer(
-  http.post(`${config.ollamaUrl}/api/generate`, async ({ request }) => {
-    const body = (await request.json()) as { prompt: string }
+describe('RagOrchestrator (Mocked AiClient)', () => {
+  const mockGenerate = vi.fn()
 
-    let responseText = ''
-    if (body.prompt.includes('Analyze:')) {
-      responseText =
-        '{"strategy": "precise", "queries": ["What is in my history?"], "hardKeywords": ["mocked"], "filters": {}}'
-    } else if (body.prompt.includes('You are the Researcher.')) {
-      responseText =
-        '[{"fact": "Based on your history, there is a Mocked Title.", "node_id": 0, "thread": "Mocked Title"}]'
-    } else if (body.prompt.includes('You are the Narrator.')) {
-      responseText = 'Based on your history, there is a Mocked Title.'
-    } else if (body.prompt.includes('Verify the answer.')) {
-      responseText = '{"status": "ok"}'
-    } else {
-      responseText = '{"status": "ok"}'
-    }
+  beforeEach(() => {
+    vi.restoreAllMocks()
+    mockGenerate.mockReset()
 
-    return HttpResponse.json({
-      model: config.ollamaModel,
-      created_at: new Date().toISOString(),
-      response: responseText,
-      done: true,
-    })
+    vi.spyOn(AiClient.prototype, 'generate').mockImplementation(mockGenerate)
+    vi.spyOn(VectorStore.prototype, 'search').mockResolvedValue(ok(mockSearchOutcome))
+    vi.spyOn(VectorStore.prototype, 'validate').mockResolvedValue(ok(undefined))
+    vi.spyOn(RipgrepSearch.prototype, 'captureSearchMatches').mockResolvedValue(ok([]))
   })
-)
 
-beforeAll(() => mswServer.listen())
-afterEach(() => {
-  mswServer.resetHandlers()
-  vi.restoreAllMocks()
-})
-afterAll(() => mswServer.close())
-
-describe('RagOrchestrator (MSW Mocked)', () => {
   it('should orchestrate the RAG flow successfully', async () => {
-    vi.spyOn(VectorStore.prototype, 'search').mockResolvedValue(mockSearchOutcome)
-    vi.spyOn(VectorStore.prototype, 'validate').mockResolvedValue(undefined)
-    vi.spyOn(RgSearch.prototype, 'captureSearchMatches').mockResolvedValue([])
+    mockGenerate
+      .mockResolvedValueOnce(
+        ok(
+          '{"strategy": "precise", "queries": ["What is in my history?"], "hardKeywords": ["mocked"]}'
+        )
+      )
+      .mockResolvedValueOnce(
+        ok('[{"fact": "Based on your history, there is a Mocked Title.", "node_id": 0}]')
+      )
+      .mockResolvedValueOnce(ok('[{"index": 0, "relevant": true}]'))
+      .mockResolvedValueOnce(ok('Based on your history, there is a Mocked Title.'))
+      .mockResolvedValueOnce(ok('{"status": "ok"}'))
 
-    const ragOrchestratorInstance = new RagOrchestrator()
-    const consoleLogSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
+    const infoSpy = vi.spyOn(logger, 'info').mockImplementation(() => {})
 
-    await ragOrchestratorInstance.answerQuestion('What is in my history?')
+    const ragOrchestratorInstance = new RagOrchestrator(mockConfig)
 
-    expect(consoleLogSpy).toHaveBeenCalledWith(expect.stringContaining('Based on your history'))
-    expect(consoleLogSpy).toHaveBeenCalledWith(expect.stringContaining('Mocked Title'))
+    try {
+      await ragOrchestratorInstance.answerQuestion('What is in my history?')
 
-    consoleLogSpy.mockRestore()
+      const infoCalls = infoSpy.mock.calls.flat().join(' ')
+      expect(infoCalls).toContain('Based on your history')
+      expect(infoCalls).toContain('Mocked Title')
+    } finally {
+      infoSpy.mockRestore()
+    }
   })
 })

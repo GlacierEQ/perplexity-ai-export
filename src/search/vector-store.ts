@@ -1,235 +1,317 @@
-import { LocalIndex } from 'vectra'
+import { errorBus } from '../utils/logging/error-bus.js'
+import { LocalIndex, type QueryResult } from 'vectra'
 import { join } from 'node:path'
 import { readFileSync, readdirSync, statSync } from 'node:fs'
-import { config } from '../utils/config.js'
-import { logger } from '../utils/logger.js'
-import { OllamaClient } from '../ai/ollama-client.js'
-import { chunkMarkdown } from '../utils/chunking.js'
+import { type Config } from '../utils/config.js'
+import { logger } from '../utils/logging/logger.js'
+import { AiClient } from '../ai/ai-client.js'
+import { chunkMarkdown } from './chunking.js'
+import { errorMessageOf } from '../utils/extract-error-message.js'
+import { ok, err, createResult, type Result } from 'super-result'
 
 export type VectorDocMeta = Record<string, string>
+export type MetadataFilter = NonNullable<Parameters<LocalIndex['queryItems']>[3]>
 
 export interface VectorSearchResult {
   meta: VectorDocMeta
   score: number
 }
 
+export class VectorStoreError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'VectorStoreError'
+  }
+}
+
+export class EmbeddingError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'VectorStoreEmbeddingError'
+  }
+}
+
+export class SearchError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'VectorStoreSearchError'
+  }
+}
+
 export class VectorStore {
-  static readonly VectorStoreError = class extends Error {
-    constructor(message: string) {
-      super(message)
-      this.name = 'VectorStoreError'
-    }
-  }
+  private readonly vectorIndex: LocalIndex
+  private readonly aiClient: AiClient
+  private readonly resultFactory = createResult<VectorStoreError>((error: unknown) =>
+    error instanceof VectorStoreError ? error : new VectorStoreError(String(error))
+  )
 
-  static readonly IndexError = class extends Error {
-    constructor(message: string) {
-      super(message)
-      this.name = 'VectorStoreIndexError'
-    }
-  }
-
-  static readonly EmbeddingError = class extends Error {
-    constructor(message: string) {
-      super(message)
-      this.name = 'VectorStoreEmbeddingError'
-    }
-  }
-
-  static readonly SearchError = class extends Error {
-    constructor(message: string) {
-      super(message)
-      this.name = 'VectorStoreSearchError'
-    }
-  }
-
-  private vectorIndex: LocalIndex
-  private ollamaClient: OllamaClient
-
-  constructor() {
+  constructor(private readonly config: Config) {
     this.vectorIndex = new LocalIndex(config.vectorIndexPath)
-    this.ollamaClient = new OllamaClient()
+    this.aiClient = new AiClient(config)
   }
 
-  async validate(): Promise<void> {
-    try {
-      await this.ollamaClient.validate()
-    } catch (_error) {
-      throw new VectorStore.VectorStoreError(
-        `Vector store validation failed: ${_error instanceof Error ? _error.message : String(_error)}`
+  async validate(): Promise<Result<void, VectorStoreError>> {
+    const result = await this.aiClient.validate()
+    if (!result.ok)
+      return err(
+        new VectorStoreError(`Vector store validation failed: ${errorMessageOf(result.error)}`)
       )
-    }
+    return ok(undefined)
   }
 
-  async rebuildFromExports(): Promise<void> {
+  async rebuildFromExports(): Promise<Result<void, VectorStoreError>> {
     logger.info('Building vector index from exports folder...')
-    const markdownFiles = this.getMarkdownFilesRecursively(config.exportDir)
+    const markdownFilePaths = this.getMarkdownFilePathsRecursively(this.config.exportDir)
 
-    if (markdownFiles.length === 0) {
+    if (markdownFilePaths.length === 0) {
       logger.warn('No markdown files found to index.')
-      return
+      return ok(undefined)
     }
 
-    await this.ensureIndexExists()
-    await this.processMarkdownFilesByBatches(markdownFiles)
+    const ensureResult = await this.ensureIndexExists()
+    if (!ensureResult.ok) return ensureResult
 
-    logger.success('Vector index rebuild complete.')
+    const batchResult = await this.processMarkdownFilesByBatches(markdownFilePaths)
+    if (!batchResult.ok) return batchResult
+
+    logger.info('Vector index rebuild complete.')
+    return ok(undefined)
   }
 
-  async search(query: string, limit = 10): Promise<VectorSearchResult[]> {
-    try {
-      const queryEmbedding = await this.generateQueryEmbedding(query)
-      const rawResults = await this.queryVectorIndex(queryEmbedding, query, limit)
-      return this.formatVectorSearchResults(rawResults)
-    } catch (_error) {
-      throw new VectorStore.SearchError(
-        `Vector search failed: ${_error instanceof Error ? _error.message : String(_error)}`
-      )
-    }
+  async search(query: string, limit = 10): Promise<Result<VectorSearchResult[], SearchError>> {
+    const embeddingResult = await this.generateQueryEmbedding(query)
+    if (!embeddingResult.ok)
+      return err(new SearchError(`Vector search failed: ${errorMessageOf(embeddingResult.error)}`))
+
+    const queryResult = await this.queryVectorIndex(embeddingResult.value, query, limit)
+    if (!queryResult.ok)
+      return err(new SearchError(`Vector search failed: ${errorMessageOf(queryResult.error)}`))
+
+    return ok(this.formatVectorSearchResults(queryResult.value))
   }
 
   async searchWithMetadataFilter(
     query: string,
-    filter: (meta: Record<string, any>) => boolean,
+    filter: MetadataFilter,
     limit = 10
-  ): Promise<VectorSearchResult[]> {
-    try {
-      const queryEmbedding = await this.generateQueryEmbedding(query)
-      const rawResults = await this.vectorIndex.queryItems(
-        queryEmbedding,
-        query,
-        limit,
-        filter as any
+  ): Promise<Result<VectorSearchResult[], SearchError>> {
+    const embeddingResult = await this.generateQueryEmbedding(query)
+    if (!embeddingResult.ok)
+      return err(
+        new SearchError(`Filtered vector search failed: ${errorMessageOf(embeddingResult.error)}`)
       )
-      return this.formatVectorSearchResults(rawResults)
-    } catch (_error) {
-      throw new VectorStore.SearchError(
-        `Filtered vector search failed: ${_error instanceof Error ? _error.message : String(_error)}`
-      )
-    }
+
+    const queryResult = await this.vectorIndex.queryItems<VectorDocMeta>(
+      embeddingResult.value,
+      query,
+      limit,
+      filter
+    )
+    return ok(this.formatVectorSearchResults(queryResult))
   }
 
-  private async ensureIndexExists(): Promise<void> {
-    if (!(await this.vectorIndex.isIndexCreated())) {
-      await this.vectorIndex.createIndex()
+  private async ensureIndexExists(): Promise<Result<void, VectorStoreError>> {
+    const checkResult = await this.resultFactory.from(() => this.vectorIndex.isIndexCreated())
+    if (!checkResult.ok) return checkResult
+
+    if (!checkResult.value) {
+      const createResult = await this.resultFactory.from(() => this.vectorIndex.createIndex())
+      if (!createResult.ok) return createResult
     }
+    return ok(undefined)
   }
 
-  private getMarkdownFilesRecursively(directory: string): string[] {
-    const entries = readdirSync(directory)
-    const files: string[] = []
+  private getMarkdownFilePathsRecursively(directoryPath: string): string[] {
+    const directoryEntries = readdirSync(directoryPath)
+    const markdownFilePaths: string[] = []
 
-    for (const entry of entries) {
-      const fullPath = join(directory, entry)
-      const fileStatus = statSync(fullPath)
-      if (fileStatus.isDirectory()) {
-        files.push(...this.getMarkdownFilesRecursively(fullPath))
-      } else if (fileStatus.isFile() && fullPath.endsWith('.md')) {
-        files.push(fullPath)
+    for (const entryName of directoryEntries) {
+      const fullPath = join(directoryPath, entryName)
+      const pathStatus = statSync(fullPath)
+
+      if (pathStatus.isDirectory()) {
+        markdownFilePaths.push(...this.getMarkdownFilePathsRecursively(fullPath))
+      } else if (pathStatus.isFile() && fullPath.endsWith('.md')) {
+        markdownFilePaths.push(fullPath)
       }
     }
-    return files
+    return markdownFilePaths
   }
 
-  private async processMarkdownFilesByBatches(files: string[]): Promise<void> {
+  private async processMarkdownFilesByBatches(
+    filePaths: string[]
+  ): Promise<Result<void, VectorStoreError>> {
     await this.vectorIndex.beginUpdate()
+
+    const batchResult = await this.buildEmbeddingBatch(filePaths)
+
+    const endUpdateResult = await this.resultFactory.from(() => this.vectorIndex.endUpdate())
+    if (!endUpdateResult.ok) {
+      logger.warn(`Failed to endUpdate cleanly: ${errorMessageOf(endUpdateResult.error)}`)
+      const cancelResult = await this.resultFactory.from(() => this.vectorIndex.cancelUpdate())
+      if (!cancelResult.ok) {
+        logger.warn(`Failed to cancelUpdate: ${errorMessageOf(cancelResult.error)}`)
+      }
+    }
+
+    return batchResult
+  }
+
+  private async buildEmbeddingBatch(filePaths: string[]): Promise<Result<void, VectorStoreError>> {
     const EMBEDDING_BATCH_SIZE = 10
     let pendingTextsToEmbed: string[] = []
     let pendingMetadataToInsert: VectorDocMeta[] = []
+    const batchFailures: string[] = []
 
-    for (let i = 0; i < files.length; i++) {
-      const filePath = files[i]!
-      const { contentChunks, fileMetadata } = this.extractContentAndMetadata(filePath)
+    for (let i = 0; i < filePaths.length; i++) {
+      const currentFilePath = filePaths[i]
+      if (!currentFilePath) continue
 
-      for (let j = 0; j < contentChunks.length; j++) {
-        const textChunk = contentChunks[j]!
+      const { contentChunks, fileMetadata } = this.extractContentAndMetadata(currentFilePath)
+
+      for (let chunkIndex = 0; chunkIndex < contentChunks.length; chunkIndex++) {
+        const textChunk = contentChunks[chunkIndex]
+        if (!textChunk) continue
         pendingTextsToEmbed.push(textChunk)
         pendingMetadataToInsert.push({
           ...fileMetadata,
-          id: `${fileMetadata['id']}_part_${j}`,
-          title: `${fileMetadata['title']} (Part ${j + 1})`,
+          id: `${fileMetadata['id']}_part_${chunkIndex}`,
+          title: `${fileMetadata['title']} (Part ${chunkIndex + 1})`,
           snippet: textChunk,
         })
 
         if (pendingTextsToEmbed.length >= EMBEDDING_BATCH_SIZE) {
-          await this.processAndInsertEmbeddingBatch(pendingTextsToEmbed, pendingMetadataToInsert)
+          const batchFailure = await this.processAndInsertEmbeddingBatch(
+            pendingTextsToEmbed,
+            pendingMetadataToInsert
+          )
+          if (batchFailure) batchFailures.push(batchFailure)
           pendingTextsToEmbed = []
           pendingMetadataToInsert = []
         }
       }
 
       if ((i + 1) % 10 === 0) {
-        logger.debug(`Processed ${i + 1}/${files.length} files...`)
+        logger.debug(`Processed ${i + 1}/${filePaths.length} files...`)
       }
     }
 
     if (pendingTextsToEmbed.length > 0) {
-      await this.processAndInsertEmbeddingBatch(pendingTextsToEmbed, pendingMetadataToInsert)
+      const batchFailure = await this.processAndInsertEmbeddingBatch(
+        pendingTextsToEmbed,
+        pendingMetadataToInsert
+      )
+      if (batchFailure) batchFailures.push(batchFailure)
     }
 
-    await this.vectorIndex.endUpdate()
+    if (batchFailures.length > 0) {
+      return err(
+        new VectorStoreError(
+          `Index build failed: ${batchFailures.length} batch(es) dropped - ${batchFailures.join('; ')}`
+        )
+      )
+    }
+
+    return ok(undefined)
   }
 
-  private extractContentAndMetadata(path: string): {
+  private extractContentAndMetadata(filePath: string): {
     contentChunks: string[]
     fileMetadata: VectorDocMeta
   } {
-    const content = readFileSync(path, 'utf-8')
-    const titleMatch = content.match(/^# (.+)$/m)
-    const spaceMatch = content.match(/^\*\*Space:\*\* (.+?)\s{2,}$/m)
-    const idMatch = content.match(/^\*\*ID:\*\* (.+?)\s{2,}$/m)
-    const dateMatch = content.match(/^\*\*Date:\*\* (.+?)\s{2,}$/m)
+    const fileContent = readFileSync(filePath, 'utf-8')
 
-    const title = titleMatch?.[1] ?? 'Untitled'
-    const spaceName = spaceMatch?.[1] ?? 'General'
-    const baseId = idMatch?.[1] ?? path
-    const dateIso = dateMatch?.[1] ?? new Date().toISOString()
+    const titleMatch = fileContent.match(/^# (.+)$/m)
+    const spaceMatch = fileContent.match(/\*\*Space:\*\* (.+?)\s{2,}$/m)
+    const idMatch = fileContent.match(/\*\*ID:\*\* (.+?)\s{2,}$/m)
+    const dateMatch = fileContent.match(/\*\*Date:\*\* (.+?)\s{2,}$/m)
 
-    const contentChunks = chunkMarkdown(content, 1500, 100)
+    const CHUNK_SIZE_CHARS = 1500
+    const CHUNK_OVERLAP_CHARS = 100
 
-    return {
-      contentChunks,
-      fileMetadata: { id: baseId, path, title, spaceName, date: dateIso },
+    const fileMetadata: VectorDocMeta = {
+      id: idMatch?.[1] ?? filePath,
+      path: filePath,
+      title: titleMatch?.[1] ?? 'Untitled',
+      spaceName: spaceMatch?.[1] ?? 'General',
+      date: dateMatch?.[1] ?? new Date().toISOString(),
     }
+
+    const contentChunks = chunkMarkdown(fileContent, CHUNK_SIZE_CHARS, CHUNK_OVERLAP_CHARS)
+
+    return { contentChunks, fileMetadata }
   }
 
   private async processAndInsertEmbeddingBatch(
-    texts: string[],
-    metas: VectorDocMeta[]
-  ): Promise<void> {
-    try {
-      const embeddingVectors = await this.ollamaClient.embed(texts)
-      for (let k = 0; k < embeddingVectors.length; k++) {
-        const vector = embeddingVectors[k]
-        if (!vector) continue
-        await this.vectorIndex.insertItem({
-          vector,
-          metadata: metas[k] as Record<string, any>,
-        })
-      }
-    } catch (_error) {
-      logger.error(`Batch embedding failed: ${(_error as Error).message}`)
+    batchTexts: string[],
+    batchMetas: VectorDocMeta[]
+  ): Promise<string | null> {
+    const embedResult = await this.aiClient.embed(batchTexts)
+    if (!embedResult.ok) {
+      const errorMessage = `Batch embedding failed: ${errorMessageOf(embedResult.error)}`
+      errorBus.emitError(errorMessage)
+      return errorMessage
     }
+
+    const embeddingVectors = embedResult.value
+
+    if (embeddingVectors.length !== batchMetas.length) {
+      const errorMessage = `Embedding count (${embeddingVectors.length}) != metadata count (${batchMetas.length})`
+      errorBus.emitError(errorMessage)
+      return errorMessage
+    }
+
+    for (let i = 0; i < embeddingVectors.length; i++) {
+      const currentVector = embeddingVectors[i]
+      if (!currentVector) continue
+
+      await this.vectorIndex.insertItem({
+        vector: currentVector,
+        metadata: batchMetas[i],
+      })
+    }
+    return null
   }
 
-  private async generateQueryEmbedding(query: string): Promise<number[]> {
-    const [queryEmbedding] = await this.ollamaClient.embed([query])
-    if (!queryEmbedding) {
-      throw new VectorStore.EmbeddingError('Failed to generate embedding for query')
+  private async generateQueryEmbedding(query: string): Promise<Result<number[], EmbeddingError>> {
+    const result = await this.aiClient.embed([query])
+    if (!result.ok)
+      return err(
+        new EmbeddingError(
+          `Failed to generate embedding for query: ${errorMessageOf(result.error)}`
+        )
+      )
+
+    const [queryEmbeddingVector] = result.value
+    if (!queryEmbeddingVector) {
+      return err(new EmbeddingError('Failed to generate embedding for query'))
     }
-    return queryEmbedding
+    return ok(queryEmbeddingVector)
   }
 
   private async queryVectorIndex(
-    embedding: number[],
-    query: string,
-    limit: number
-  ): Promise<any[]> {
-    return this.vectorIndex.queryItems(embedding, query, limit)
+    queryEmbedding: number[],
+    queryString: string,
+    resultLimit: number
+  ): Promise<Result<QueryResult<VectorDocMeta>[], SearchError>> {
+    const searchResultFactory = createResult<SearchError>((error: unknown) =>
+      error instanceof SearchError ? error : new SearchError(String(error))
+    )
+    return searchResultFactory.from(async () => {
+      const results = await this.vectorIndex.queryItems<VectorDocMeta>(
+        queryEmbedding,
+        queryString,
+        resultLimit
+      )
+      return results
+    })
   }
 
-  private formatVectorSearchResults(results: any[]): VectorSearchResult[] {
-    return results.map((result) => ({
-      meta: result.item.metadata as VectorDocMeta,
+  private formatVectorSearchResults(
+    queryResults: QueryResult<VectorDocMeta>[]
+  ): VectorSearchResult[] {
+    return queryResults.map((result) => ({
+      meta: result.item.metadata,
       score: result.score,
     }))
   }

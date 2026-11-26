@@ -1,13 +1,29 @@
+import { errorBus } from './utils/logging/error-bus.js'
 import { Repl } from './repl/index.js'
-import { logger } from './utils/logger.js'
+import { createConfig, initializeConfigDirs } from './utils/config.js'
+import { from } from 'super-result'
 
-async function main(): Promise<void> {
-  try {
-    const repl = new Repl()
-    await repl.start()
-  } catch (error) {
-    logger.error('Failed to start REPL:', error)
+/**
+ * Entry point for the Perplexity History Export application.
+ *
+ * why: startup is wrapped in `from()` so a failed REPL launch is captured by
+ * the global error bus instead of crashing the process silently.
+ */
+async function bootstrapApplication(): Promise<void> {
+  const result = await from(async () => await runInteractiveRepl())
+  if (!result.ok) {
+    errorBus.emitError('Application failed to start', result.error)
   }
 }
 
-main()
+async function runInteractiveRepl(): Promise<void> {
+  const configResult = createConfig()
+  if (!configResult.ok) {
+    throw configResult.error
+  }
+  initializeConfigDirs(configResult.value)
+  const interactiveRepl = new Repl(configResult.value)
+  await interactiveRepl.start()
+}
+
+bootstrapApplication()

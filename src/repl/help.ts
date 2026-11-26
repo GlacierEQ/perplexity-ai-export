@@ -1,38 +1,50 @@
-import chalk from 'chalk'
-import { logger } from '../utils/logger.js'
+import { logger } from '../utils/logging/logger.js'
+
+function logAction(actionName: string, actionDescription: string): void {
+  logger.info(`  ${actionName}`)
+  logger.info(`    ${actionDescription}\n`)
+}
 
 export function showHelp(): void {
-  logger.info(chalk.bold('\n📚 Available Actions:\n'))
+  logger.info('\n📚 Available Actions:\n')
 
-  logger.info(chalk.cyan('  Start scraper (Library)'))
-  logger.info(
-    '    Run the scraper to export your Perplexity history. If a checkpoint exists, you can resume or restart.\n'
+  logAction(
+    'Start scraper (Library)',
+    'Run the scraper to export your Perplexity history. If a checkpoint exists, you can resume or restart.'
   )
 
-  logger.info(chalk.cyan('  Search conversations'))
-  logger.info(
-    '    Search through exported conversations using various modes: auto, semantic, RAG, or exact text.\n'
+  logAction(
+    'Search conversations',
+    'Search through exported conversations using various modes: auto, semantic, RAG, or exact text.'
   )
 
-  logger.info(chalk.cyan('  Build vector index'))
-  logger.info(
-    '    Build or update the local vector index from your exports to enable semantic search and RAG.\n'
+  logAction(
+    'Build vector index',
+    'Build or update the local vector index from your exports to enable semantic search and RAG.'
   )
 
-  logger.info(chalk.cyan('  Reset all data'))
-  logger.info(
-    '    Remove all stored checkpoints, authentication data, and the vector index to start fresh.\n'
+  logAction(
+    'Reset all data',
+    'Remove all stored checkpoints, authentication data, and the vector index to start fresh.'
   )
 
-  logger.info(chalk.cyan('  Help'))
-  logger.info('    Display this help overview.\n')
+  logAction('Help', 'Display this help overview.')
 
-  logger.info(chalk.cyan('  Exit'))
-  logger.info('    Close the application.\n')
+  logAction('Exit', 'Close the application.')
 
-  logger.info(chalk.bold('💡 Search & RAG Tips:\n'))
+  logger.info('\n💡 Chat with History:\n')
+  logger.info('  • Engage in a continuous, multi-turn dialogue with your knowledge base.')
+  logger.info('    The assistant maintains context and cites sources from your history.')
+
+  logger.info('\n💡 Search & RAG Tips:\n')
   logger.info(
-    '  • RAG: Ask history with Ollama. Combines vector retrieval with AI generation for comprehensive answers.'
+    '  • RAG: Ask history with LLM. Combines vector retrieval with LLM generation for comprehensive answers.'
+  )
+  logger.info(
+    '    The pipeline now includes HyDE (generates a hypothetical answer passage before searching)'
+  )
+  logger.info(
+    '    and cross-encoder reranking (rescores top candidates for higher precision) automatically.'
   )
   logger.info(
     '  • Auto Search: Intelligently switches between semantic and exact search based on query length.'
@@ -41,4 +53,12 @@ export function showHelp(): void {
     '  • Semantic: Best for finding conceptually similar topics even without exact keyword matches.'
   )
   logger.info('  • Exact: Ideal for finding specific phrases or technical terms.\n')
+
+  logger.info('🏋️  Benchmark:\n')
+  logger.info(
+    '  Run npm run benchmark to measure RAG pipeline latency across a set of test queries.'
+  )
+  logger.info(
+    '  Requires a built vector index. Edit BENCHMARK_QUERIES in src/benchmark.ts to tailor to your history.\n'
+  )
 }

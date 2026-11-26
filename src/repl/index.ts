@@ -1,75 +1,86 @@
+import { errorBus } from '../utils/logging/error-bus.js'
 import { select } from '@inquirer/prompts'
-import chalk from 'chalk'
-import { logger } from '../utils/logger.js'
+import { logger } from '../utils/logging/logger.js'
 import { CommandHandler } from './commands.js'
+import { type Config } from '../utils/config.js'
+import { from } from 'super-result'
 
 export class Repl {
-  private activeCommandHandler: CommandHandler
-  private isReplRunning = true
+  private readonly commandHandler: CommandHandler
+  private isRunning = true
 
-  constructor() {
-    this.activeCommandHandler = new CommandHandler()
+  constructor(config: Config) {
+    this.commandHandler = new CommandHandler(config)
   }
 
   async start(): Promise<void> {
-    logger.info(chalk.bold.cyan('\n🔮 Perplexity History Export Tool\n'))
+    logger.info('\n🔮 Perplexity History Export Tool\n')
     logger.info('Select commands to execute. Press Ctrl+C to exit.\n')
 
-    while (this.isReplRunning) {
-      try {
-        const selectedCommand = await select({
-          message: 'perplexity>',
-          choices: [
-            { name: 'Start scraper (Library)', value: 'start-library' },
-            { name: 'Search conversations', value: 'search' },
-            { name: 'Build vector index', value: 'vectorize' },
-            { name: 'Reset all data', value: 'reset' },
-            { name: 'Help', value: 'help' },
-            { name: 'Exit', value: 'exit' },
-          ],
-        })
+    while (this.isRunning) {
+      const selectResult = await from<string>(
+        async () =>
+          await select({
+            message: 'perplexity>',
+            choices: [
+              { name: 'Start scraper (Library)', value: 'start-library' },
+              { name: 'Search conversations', value: 'search' },
+              { name: 'Chat with history', value: 'chat' },
+              { name: 'Build vector index', value: 'vectorize' },
+              { name: 'Reset all data', value: 'reset' },
+              { name: 'Help', value: 'help' },
+              { name: 'Exit', value: 'exit' },
+            ],
+          })
+      )
 
-        await this.executeReplCommand(selectedCommand)
-      } catch (error) {
-        if (error instanceof Error && error.name === 'ExitPromptError') {
-          this.terminateRepl()
+      if (!selectResult.ok) {
+        const isUserExit =
+          selectResult.error instanceof Error && selectResult.error.name === 'ExitPromptError'
+        if (isUserExit) {
+          this.terminate()
         } else {
-          throw error
+          errorBus.emitError('Command selection failed', selectResult.error)
         }
+        continue
       }
+
+      await this.dispatchCommand(selectResult.value)
     }
   }
 
-  private async executeReplCommand(command: string): Promise<void> {
-    switch (command) {
+  private async dispatchCommand(actionValue: string): Promise<void> {
+    switch (actionValue) {
       case 'start-library':
-        await this.activeCommandHandler.handleStartLibraryExport()
+        await this.commandHandler.handleScraperWizard()
         break
       case 'search':
-        await this.activeCommandHandler.handleSearchWizard()
+        await this.commandHandler.handleSearchWizard()
+        break
+      case 'chat':
+        await this.commandHandler.handleChatWizard()
         break
       case 'vectorize':
-        await this.activeCommandHandler.handleVectorizeWizard()
+        await this.commandHandler.handleVectorizeWizard()
         break
       case 'reset':
-        await this.activeCommandHandler.handleDataReset()
+        await this.commandHandler.handleDataReset()
         break
       case 'help':
-        this.activeCommandHandler.handleShowHelp()
+        this.commandHandler.handleShowHelp()
         break
       case 'exit':
-        this.terminateRepl()
+        this.terminate()
         break
       default:
-        logger.error(`Unknown command: ${command}`)
-        this.activeCommandHandler.handleShowHelp()
+        errorBus.emitError(`Unknown action: ${actionValue}`)
+        this.commandHandler.handleShowHelp()
     }
   }
 
-  private terminateRepl(): void {
-    if (!this.isReplRunning) return
-    this.isReplRunning = false
-    logger.info(chalk.cyan('\n👋 Goodbye!\n'))
-    process.exit(0)
+  private terminate(): void {
+    if (!this.isRunning) return
+    this.isRunning = false
+    logger.info('\n👋 Goodbye!\n')
   }
 }

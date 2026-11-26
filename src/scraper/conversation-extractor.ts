@@ -1,15 +1,87 @@
-import type { BrowserContext, Page, Response } from '@playwright/test'
-import { waitStrategy } from '../utils/wait-strategy.js'
-import { logger } from '../utils/logger.js'
+import type { Page, BrowserContext } from '@playwright/test'
+import crypto from 'node:crypto'
+import { logger } from '../utils/logging/logger.js'
+import { errorMessageOf } from '../utils/extract-error-message.js'
+import { BaseAppError } from '../utils/errors.js'
+import { ok, err, type Result, from } from 'super-result'
+import { ApiDiagnosticsWriter, zodErrorPaths } from '../utils/logging/api-diagnostics.js'
+import { DEFAULT_API_VERSION } from './api-version.js'
+import { fetchThreadById } from './library-discovery.js'
 import { z } from 'zod'
+import { type Config } from '../utils/config.js'
+import { assertSafeFilename, slugify } from '../utils/shell-safety.js'
+
+// ─── Public types ────────────────────────────────────────────────────────────
+
+export interface ConversationMessage {
+  role: 'user' | 'assistant'
+  content: string
+}
 
 export interface ExtractedConversation {
   id: string
+  contentHash: string
   title: string
   spaceName: string
   timestamp: Date
   content: string
+  messages: ConversationMessage[]
+
+  /**
+   * Filesystem-safe filename for this conversation. Always derived from
+   * `id` (a UUID), never from `title`. Use this whenever a path is needed.
+   *
+   * The `title` and `content` fields are raw, untrusted strings from the
+   * Perplexity API. Do NOT pass them to:
+   *   - shell commands (exec / execSync / spawn with shell:true)
+   *   - path building (path.join, fs.writeFile with a caller-supplied name)
+   *   - SQL, HTML, YAML, JSON-as-shell-arg, etc.
+   * without escaping for the target context.
+   */
+  safeFilename: string
 }
+
+// ─── Errors ──────────────────────────────────────────────────────────────────
+
+export class ExtractionError extends BaseAppError {}
+export class NavigationError extends BaseAppError {}
+export class NotFoundError extends BaseAppError {}
+export class AuthError extends BaseAppError {}
+export class ServerError extends BaseAppError {}
+export class NoDataError extends BaseAppError {}
+export class ParsingError extends BaseAppError {}
+
+type ExtractionErrorInstance = InstanceType<typeof ExtractionError>
+type NavigationErrorInstance = InstanceType<typeof NavigationError>
+type NotFoundErrorInstance = InstanceType<typeof NotFoundError>
+type AuthErrorInstance = InstanceType<typeof AuthError>
+type ServerErrorInstance = InstanceType<typeof ServerError>
+type NoDataErrorInstance = InstanceType<typeof NoDataError>
+type ParsingErrorInstance = InstanceType<typeof ParsingError>
+
+export type ConversationExtractorError =
+  | ExtractionErrorInstance
+  | NavigationErrorInstance
+  | NotFoundErrorInstance
+  | AuthErrorInstance
+  | ServerErrorInstance
+  | NoDataErrorInstance
+  | ParsingErrorInstance
+
+// ─── Internal types ──────────────────────────────────────────────────────────
+
+type RawEntry = {
+  thread_title?: string
+  collection_info?: { title?: string }
+  updated_datetime?: string
+  query_str?: string
+  blocks?: Array<{
+    intended_usage?: string
+    markdown_block?: { answer?: string }
+  }>
+}
+
+// ─── Extractor ───────────────────────────────────────────────────────────────
 
 export class ConversationExtractor {
   private static readonly BlockSchema = z.object({
@@ -21,252 +93,236 @@ export class ConversationExtractor {
       .optional(),
   })
 
-  private static readonly EntrySchema = z.object({
-    thread_title: z.string().optional(),
-    collection_info: z
-      .object({
-        title: z.string().optional(),
-      })
-      .optional(),
+  private static readonly EntrySchema = z
+    .object({
+      thread_title: z.string().optional(),
+      collection_info: z
+        .object({
+          title: z.string().optional(),
+        })
+        .optional(),
+      updated_datetime: z.string().optional(),
+      query_str: z.string().optional(),
+      blocks: z.array(ConversationExtractor.BlockSchema).optional(),
+    })
+    .passthrough()
+
+  private static readonly TimestampCarrierSchema = z.object({
     updated_datetime: z.string().optional(),
-    query_str: z.string().optional(),
-    blocks: z.array(ConversationExtractor.BlockSchema).optional(),
   })
 
-  private static readonly ApiResponseSchema = z.union([
-    z.array(ConversationExtractor.EntrySchema),
-    z.object({
-      status: z.string().optional(),
-      entries: z.array(ConversationExtractor.EntrySchema),
-    }),
-  ])
+  private static readonly TIMEOUT_MAX_MS = 30_000
+  private static readonly TIMEOUT_MIN_MS = 8_000
+  private static readonly TIMEOUT_STEP_DOWN_MS = 3_000
+  private static readonly TIMEOUT_STEP_UP_MS = 1_000
 
-  static readonly ExtractionError = class extends Error {
-    constructor(message: string) {
-      super(message)
-      this.name = 'ExtractionError'
+  private currentTimeoutMs = ConversationExtractor.TIMEOUT_MAX_MS
+  private readonly diagnostics: ApiDiagnosticsWriter
+
+  constructor(
+    config: Config,
+    private readonly context: BrowserContext
+  ) {
+    this.diagnostics = new ApiDiagnosticsWriter(config)
+  }
+
+  reduceTimeout(): void {
+    this.currentTimeoutMs = Math.max(
+      ConversationExtractor.TIMEOUT_MIN_MS,
+      this.currentTimeoutMs - ConversationExtractor.TIMEOUT_STEP_DOWN_MS
+    )
+    logger.debug(`[extractor] timeout reduced to ${this.currentTimeoutMs}ms`)
+  }
+
+  recoverTimeout(): void {
+    this.currentTimeoutMs = Math.min(
+      ConversationExtractor.TIMEOUT_MAX_MS,
+      this.currentTimeoutMs + ConversationExtractor.TIMEOUT_STEP_UP_MS
+    )
+  }
+
+  // ─── Public entrypoint ────────────────────────────────────────────────────
+
+  async extract(
+    conversationUrl: string,
+    expectedId?: string
+  ): Promise<Result<ExtractedConversation, ConversationExtractorError>> {
+    const pageResult = await this.getApiPage()
+    if (!pageResult.ok) return err(pageResult.error)
+
+    const page = pageResult.value
+    const uuid = expectedId ?? this.extractIdFromUrl(conversationUrl)
+    if (!uuid || uuid === 'unknown') {
+      return err(new ParsingError(`Could not determine thread uuid from ${conversationUrl}`))
     }
-  }
 
-  static readonly NavigationError = class extends Error {
-    constructor(message: string) {
-      super(message)
-      this.name = 'NavigationError'
+    const rawResult = await fetchThreadById(page, uuid, DEFAULT_API_VERSION, {
+      timeoutMs: this.currentTimeoutMs,
+    })
+
+    if (!rawResult.ok) {
+      return err(this.classifyFetchError(rawResult.error))
     }
-  }
 
-  static readonly NotFoundError = class extends Error {
-    constructor(message: string) {
-      super(message)
-      this.name = 'NotFoundError'
+    const apiData = {
+      entries: rawResult.value.entries ?? [],
+      partial: false,
     }
+
+    return this.parseConversationData(apiData, conversationUrl, uuid)
   }
 
-  static readonly AuthError = class extends Error {
-    constructor(message: string) {
-      super(message)
-      this.name = 'AuthError'
+  // ─── Page acquisition ────────────────────────────────────────────────────
+  //
+  // We need a page whose origin is perplexity.ai so that `credentials: 'include'`
+  // inside page.evaluate(fetch(...)) actually sends the session cookies. The
+  // discovery phase leaves one such page behind; if for some reason it isn't
+  // there, fall back to a fresh navigation.
+
+  private async getApiPage(): Promise<Result<Page, ExtractionErrorInstance>> {
+    const pagesResult = await from(async () => this.context.pages())
+    if (!pagesResult.ok) {
+      return err(new ExtractionError(errorMessageOf(pagesResult.error)))
     }
-  }
 
-  static readonly ServerError = class extends Error {
-    constructor(message: string) {
-      super(message)
-      this.name = 'ServerError'
-    }
-  }
+    const pages = pagesResult.value
+    const onPerplexity = pages.find((p) => p.url().startsWith('https://www.perplexity.ai'))
+    if (onPerplexity) return ok(onPerplexity)
 
-  static readonly NoDataError = class extends Error {
-    constructor(message: string) {
-      super(message)
-      this.name = 'NoDataError'
-    }
-  }
-
-  static readonly ParsingError = class extends Error {
-    constructor(message: string) {
-      super(message)
-      this.name = 'ParsingError'
-    }
-  }
-
-  private readonly context: BrowserContext
-
-  constructor(context: BrowserContext) {
-    this.context = context
-  }
-
-  async extract(url: string): Promise<ExtractedConversation> {
-    await this.ensureContextIsAlive()
-
-    let page: Page | null = null
-    try {
-      page = await this.context.newPage()
-    } catch (_error) {
-      throw new ConversationExtractor.ExtractionError(
-        `Failed to create new page: ${_error instanceof Error ? _error.message : String(_error)}`
+    const page = pages[0] ?? (await this.context.newPage())
+    const navResult = await from(async () =>
+      page.goto('https://www.perplexity.ai', { waitUntil: 'domcontentloaded' })
+    )
+    if (!navResult.ok) {
+      return err(
+        new ExtractionError(
+          `Failed to establish perplexity.ai page: ${errorMessageOf(navResult.error)}`
+        )
       )
     }
 
-    const apiDataPromise = this.captureConversationApiResponse(page)
-
-    try {
-      await this.navigateToConversationUrl(page, url)
-      await waitStrategy.afterScroll(page)
-
-      const apiData = await apiDataPromise
-      if (!apiData) {
-        throw new ConversationExtractor.NoDataError('API response timeout or not found')
-      }
-
-      const parsed = this.parseConversationData(apiData, url)
-      if (!parsed) {
-        throw new ConversationExtractor.ParsingError('Failed to parse conversation data')
-      }
-
-      return parsed
-    } catch (_error) {
-      if (_error instanceof Error) throw _error
-      throw new ConversationExtractor.ExtractionError(String(_error))
-    } finally {
-      if (page) {
-        await page.close().catch((e) => {
-          logger.warn(`Failed to close page: ${e}`)
-        })
-      }
-    }
+    return ok(page)
   }
 
-  private async ensureContextIsAlive(): Promise<void> {
-    if (!this.context) {
-      throw new ConversationExtractor.ExtractionError('Browser context is missing')
+  // ─── Error classification ────────────────────────────────────────────────
+
+  private classifyFetchError(error: unknown): ConversationExtractorError {
+    const msg = errorMessageOf(error)
+    if (msg.includes('HTTP 404')) return new NotFoundError('Conversation not found (404)')
+    if (msg.includes('HTTP 401') || msg.includes('HTTP 403')) {
+      return new AuthError('Authentication required or expired')
     }
-    try {
-      await this.context.pages()
-    } catch (_error) {
-      throw new ConversationExtractor.ExtractionError('Browser context is no longer available')
-    }
+    if (/HTTP 5\d\d/.test(msg)) return new ServerError(msg)
+    return new NoDataError(msg)
   }
 
-  private captureConversationApiResponse(page: Page): Promise<any> {
-    let resolved = false
+  // ─── Hashing ─────────────────────────────────────────────────────────────
 
-    return new Promise((resolve) => {
-      const timeout = setTimeout(() => {
-        if (!resolved) {
-          logger.warn('API response timeout – resolving with null')
-          resolved = true
-          resolve(null)
-        }
-      }, 30000)
+  hashEntries(entries: unknown[]): string {
+    const sorted = entries.map((e) => this.sortEntryForHash(e))
+    return crypto.createHash('sha256').update(sorted.join('|')).digest('hex')
+  }
 
-      page.on('response', async (response: Response) => {
-        if (resolved) return
+  private sortEntryForHash(entry: unknown): string {
+    const str = JSON.stringify(entry)
+    const result = from(() => JSON.stringify(this.sortKeys(JSON.parse(str))))
+    return result.ok ? result.value : str
+  }
 
-        const url = response.url()
-        if (!url.includes('/rest/thread/') || url.includes('list_ask_threads')) return
+  private sortKeys(obj: unknown): unknown {
+    if (Array.isArray(obj)) return obj.map((item) => this.sortKeys(item))
+    if (obj !== null && typeof obj === 'object') {
+      return Object.keys(obj as object)
+        .sort()
+        .reduce(
+          (acc, key) => {
+            acc[key] = this.sortKeys((obj as Record<string, unknown>)[key])
+            return acc
+          },
+          {} as Record<string, unknown>
+        )
+    }
+    return obj
+  }
 
-        logger.info(`Found matching thread API response: ${url}`)
+  // ─── Parsing pipeline ────────────────────────────────────────────────────
 
-        if (page.isClosed()) {
-          logger.warn('Page is closed – cannot read response body')
-          return
-        }
+  private parseConversationData(
+    apiData: { entries: unknown[]; partial: boolean },
+    conversationUrl: string,
+    expectedId?: string
+  ): Result<ExtractedConversation, ParsingErrorInstance> {
+    const formattedEntries = this.ensureEntriesFormat(apiData.entries, conversationUrl)
 
-        try {
-          const json = await response.json()
-          if (resolved) return
-
-          const parseResult = ConversationExtractor.ApiResponseSchema.safeParse(json)
-          if (!parseResult.success) {
-            logger.warn(`API response validation failed: ${parseResult.error.message}`)
-          }
-
-          clearTimeout(timeout)
-          resolved = true
-          resolve(json)
-        } catch (_error) {
-          if (resolved) return
-          logger.error(`Failed to parse JSON from thread API: ${_error}`)
-        }
+    if (formattedEntries.length === 0) {
+      this.diagnostics.writeFailure({
+        url: conversationUrl,
+        errorType: 'empty_entries',
       })
+      logger.warn(`No parseable entries for ${conversationUrl}`)
+      return err(new ParsingError('Failed to parse conversation data'))
+    }
+
+    const entriesValidationResult = z
+      .array(ConversationExtractor.EntrySchema)
+      .nonempty({ message: 'No valid entries found' })
+      .safeParse(formattedEntries)
+
+    if (!entriesValidationResult.success) {
+      logger.warn(
+        `Entry validation failed for ${conversationUrl}: ${entriesValidationResult.error.message}`
+      )
+      const paths = zodErrorPaths(entriesValidationResult)
+      this.diagnostics.writeFailure({
+        url: conversationUrl,
+        errorType: 'zod_error',
+        zodErrorDetails: paths,
+      })
+      return err(new ParsingError('Failed to parse conversation data'))
+    }
+
+    const validatedEntries = entriesValidationResult.data
+    const firstEntry = validatedEntries[0]!
+    const conversationId = expectedId ?? this.extractIdFromUrl(conversationUrl)
+
+    const title = firstEntry.thread_title ?? 'Untitled'
+    const spaceName = firstEntry.collection_info?.title ?? 'General'
+    const timestamp = this.extractTimestamp(firstEntry, apiData)
+    const contentHash = this.hashEntries(validatedEntries)
+    const messages = this.parseMessages(validatedEntries, title)
+    const markdownContent = this.convertMessagesToMarkdown(messages)
+
+    if (!markdownContent && messages.length === 0) {
+      logger.warn(`Thread has no content or messages: ${conversationUrl}`)
+      return err(new ParsingError('Failed to parse conversation data'))
+    }
+
+    const safeFilename = `${conversationId}-${slugify(title)}`
+    assertSafeFilename(safeFilename)
+
+    return ok({
+      id: conversationId,
+      title,
+      spaceName,
+      timestamp,
+      content: markdownContent,
+      contentHash,
+      messages,
+      safeFilename,
     })
   }
 
-  private async navigateToConversationUrl(page: Page, url: string): Promise<void> {
-    const response = await page.goto(url, {
-      waitUntil: 'domcontentloaded',
-      timeout: 30000,
-    })
+  private ensureEntriesFormat(data: unknown[], url: string): unknown[] {
+    if (Array.isArray(data)) return data as unknown[]
 
-    this.validateNavigationResponse(response)
-  }
-
-  private validateNavigationResponse(response: Response | null): void {
-    if (!response) {
-      throw new ConversationExtractor.NavigationError('Navigation failed – no response')
+    const dataObject = data as Record<string, unknown>
+    if (dataObject && Array.isArray(dataObject.entries)) {
+      return dataObject.entries as unknown[]
     }
+    if (dataObject && (dataObject.query_str || dataObject.blocks)) return [data]
 
-    const status = response.status()
-    if (status === 404) {
-      throw new ConversationExtractor.NotFoundError('Conversation not found (404)')
-    }
-    if (status === 403 || status === 401) {
-      throw new ConversationExtractor.AuthError('Authentication required or expired')
-    }
-    if (status >= 500) {
-      throw new ConversationExtractor.ServerError(`Server error (${status})`)
-    }
-    if (status >= 400) {
-      throw new ConversationExtractor.NavigationError(`HTTP error ${status}`)
-    }
-  }
-
-  private parseConversationData(data: any, url: string): ExtractedConversation | null {
-    try {
-      const entries = this.ensureEntriesFormat(data)
-
-      const parseResult = z
-        .array(ConversationExtractor.EntrySchema)
-        .nonempty({ message: 'No valid entries found' })
-        .safeParse(entries)
-
-      if (!parseResult.success) {
-        logger.warn(`Entry validation failed for ${url}: ${parseResult.error.message}`)
-        return null
-      }
-
-      const validEntries = parseResult.data
-      const firstEntry = validEntries[0]!
-      const id = this.extractIdFromUrl(url)
-      const title = firstEntry.thread_title ?? data.thread_title ?? 'Untitled'
-      const spaceName =
-        firstEntry.collection_info?.title ?? data.collection_info?.title ?? 'General'
-      const timestamp = this.extractTimestamp(firstEntry, data)
-      const content = this.convertEntriesToMarkdown(validEntries, title)
-
-      if (!content) {
-        logger.warn(`Thread has empty content after formatting: ${url}`)
-        return null
-      }
-
-      return { id, title, spaceName, timestamp, content }
-    } catch (_error) {
-      logger.error('Failed to parse conversation data.')
-      return null
-    }
-  }
-
-  private ensureEntriesFormat(data: any): any[] {
-    if (Array.isArray(data)) {
-      return data
-    }
-    if (Array.isArray(data.entries) && data.entries.length > 0) {
-      return data.entries
-    }
-    if (data && (data.query_str || data.blocks)) {
-      return [data]
-    }
+    logger.warn(`Unknown API response shape for ${url}`)
+    this.diagnostics.writeFailure({ url, errorType: 'unknown_shape' }).catch(() => {})
     return []
   }
 
@@ -275,42 +331,68 @@ export class ConversationExtractor {
     return match?.[1] ?? 'unknown'
   }
 
-  private extractTimestamp(firstEntry: any, data: any): Date {
-    const ts = firstEntry.updated_datetime ?? data.updated_datetime
-    return ts ? new Date(ts) : new Date()
+  private extractTimestamp(
+    firstEntry: RawEntry,
+    data: { entries: unknown[]; partial: boolean }
+  ): Date {
+    const parsed = ConversationExtractor.TimestampCarrierSchema.safeParse(data)
+    const fallbackTimestamp = parsed.success ? parsed.data.updated_datetime : undefined
+    const rawTimestamp = firstEntry.updated_datetime ?? fallbackTimestamp
+    return rawTimestamp ? new Date(rawTimestamp) : new Date()
   }
 
-  private convertEntriesToMarkdown(entries: any[], threadTitle: string): string {
-    let markdown = ''
+  private parseMessages(entries: RawEntry[], threadTitle: string): ConversationMessage[] {
+    const messages: ConversationMessage[] = []
 
     for (let i = 0; i < entries.length; i++) {
-      const entry = entries[i]
-      let question = entry.query_str ?? ''
-
-      if (!question) {
-        if (i === 0) {
-          question = threadTitle
-        } else {
-          question = 'Follow‑up'
-        }
-      }
-
-      let fullAnswer = ''
-      for (const block of entry.blocks ?? []) {
-        if (block.markdown_block?.answer) {
-          fullAnswer += block.markdown_block.answer + '\n\n'
-        }
-      }
+      const entry = entries[i]!
+      const question = entry.query_str ?? (i === 0 ? threadTitle : 'Follow-up')
 
       if (question) {
-        markdown += `## ${question}\n\n`
+        messages.push({ role: 'user', content: question })
       }
-      if (fullAnswer) {
-        markdown += `${fullAnswer.trim()}\n\n`
+
+      const answer = this.pickAnswerFromBlocks(entry.blocks ?? [])
+      if (answer) {
+        messages.push({ role: 'assistant', content: answer })
       }
-      markdown += '---\n\n'
     }
 
+    return messages
+  }
+
+  /**
+   * A single entry can contain several markdown-bearing blocks with the same
+   * textual content:
+   *
+   *   - `ask_text_0_markdown` — the full answer, single chunk
+   *   - `ask_text`            — the same answer, chunked into ~15-char pieces
+   *
+   * Both expose `markdown_block.answer`. Naively concatenating them duplicates
+   * the entire answer. Prefer `ask_text_0_markdown`, fall back to `ask_text`,
+   * then to whatever markdown block is present.
+   */
+  private pickAnswerFromBlocks(blocks: NonNullable<RawEntry['blocks']>): string {
+    const withAnswer = blocks.filter((b) => b.markdown_block?.answer)
+    if (withAnswer.length === 0) return ''
+
+    const preferred =
+      withAnswer.find((b) => b.intended_usage === 'ask_text_0_markdown') ??
+      withAnswer.find((b) => b.intended_usage === 'ask_text') ??
+      withAnswer[0]
+
+    return preferred?.markdown_block?.answer?.trim() ?? ''
+  }
+
+  private convertMessagesToMarkdown(messages: ConversationMessage[]): string {
+    let markdown = ''
+    for (const message of messages) {
+      if (message.role === 'user') {
+        markdown += `## ${message.content}\n\n`
+      } else {
+        markdown += `${message.content}\n\n---\n\n`
+      }
+    }
     return markdown.trim()
   }
 }

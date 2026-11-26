@@ -1,104 +1,247 @@
+import { errorBus } from '../utils/logging/error-bus.js'
 import { z } from 'zod'
-import { config } from '../utils/config.js'
-import { logger } from '../utils/logger.js'
+import { type Config } from '../utils/config.js'
+import { logger } from '../utils/logging/logger.js'
+import { ok, err, type Result } from 'super-result'
+import { ApiDiagnosticsWriter, zodErrorPaths } from '../utils/logging/api-diagnostics.js'
+import { errorMessageOf } from '../utils/extract-error-message.js'
 
-const embeddingItemSchema = z.object({ embedding: z.array(z.number()) })
-const openAiFormatSchema = z.object({ data: z.array(embeddingItemSchema) })
-const legacyFormatSchema = z.object({ embedding: z.array(z.number()) })
+const OLLAMA_REQUEST_TIMEOUT_MS = 120_000
+
+const embeddingItemSchema = z.object({ embedding: z.array(z.number()) }).passthrough()
+const openAiFormatSchema = z.object({ data: z.array(embeddingItemSchema).optional() }).passthrough()
+const legacyFormatSchema = z.object({ embedding: z.array(z.number()) }).passthrough()
 
 const generationResponseSchema = z.object({
   model: z.string(),
   created_at: z.string(),
-  response: z.string(),
+  response: z.string().optional(),
+  message: z
+    .object({
+      role: z.string(),
+      content: z.string(),
+    })
+    .optional(),
   done: z.boolean(),
+  prompt_eval_count: z.number().optional(),
+  eval_count: z.number().optional(),
 })
 
+export interface ChatMessage {
+  role: 'system' | 'user' | 'assistant'
+  content: string
+}
+
+export interface LlmResponse {
+  content: string
+  usage: {
+    promptTokens: number
+    completionTokens: number
+    totalTokens: number
+  }
+}
+
+export class OllamaError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'OllamaError'
+  }
+}
+
 export class OllamaClient {
-  static readonly OllamaError = class extends Error {
-    constructor(message: string) {
-      super(message)
-      this.name = 'OllamaError'
-    }
+  private readonly config: Config
+  private readonly diagnosticsWriter: ApiDiagnosticsWriter
+
+  constructor(config: Config) {
+    this.config = config
+    this.diagnosticsWriter = new ApiDiagnosticsWriter(config)
   }
 
-  async embed(texts: string[]): Promise<number[][]> {
-    if (texts.length === 0) return []
+  async embed(inputTexts: string[]): Promise<Result<number[][], OllamaError>> {
+    if (inputTexts.length === 0) return ok([])
 
     const requestBody = {
-      model: config.ollamaEmbedModel,
-      input: texts,
+      model: this.config.ollamaEmbedModel,
+      input: inputTexts,
     }
 
-    const responseData = await this.performOllamaHttpRequest('/v1/embeddings', requestBody)
-    return this.parseEmbeddingsFromResponse(responseData)
+    const httpResult = await this.performOllamaHttpRequest('/v1/embeddings', requestBody)
+    if (!httpResult.ok) return httpResult
+
+    return this.parseEmbeddingsFromResponse(httpResult.value.data, httpResult.value.rawText)
   }
 
-  async generate(prompt: string, modelOverride?: string): Promise<string> {
+  async generate(promptText: string, modelOverride?: string): Promise<Result<string, OllamaError>> {
     const requestBody = {
-      model: modelOverride ?? config.ollamaModel,
-      prompt,
+      model: modelOverride ?? this.config.ollamaModel,
+      prompt: promptText,
       stream: false,
     }
 
-    const responseData = await this.performOllamaHttpRequest('/api/generate', requestBody)
-    const validatedData = generationResponseSchema.parse(responseData)
-    return validatedData.response
-  }
+    const httpResult = await this.performOllamaHttpRequest('/api/generate', requestBody)
+    if (!httpResult.ok) return httpResult
 
-  async validate(): Promise<void> {
-    logger.info('Validating Ollama configuration...')
-    try {
-      await this.embed(['ping'])
-      logger.success('Ollama embeddings look good.')
-    } catch (_error) {
-      const message = _error instanceof Error ? _error.message : String(_error)
-      throw new OllamaClient.OllamaError(`Ollama validation failed: ${message}`)
+    const parseResult = generationResponseSchema.safeParse(httpResult.value.data)
+    if (!parseResult.success) {
+      const paths = zodErrorPaths(parseResult, httpResult.value.rawText)
+      this.diagnosticsWriter.writeFailure({
+        url: `${this.config.ollamaUrl}/api/generate`,
+        errorType: 'zod_error',
+        zodErrorDetails: paths,
+        rawResponse: httpResult.value.rawText,
+      })
+      return err(new OllamaError(`Invalid generate response: ${parseResult.error.message}`))
     }
+
+    return ok(parseResult.data.response || '')
   }
 
-  private async performOllamaHttpRequest(endpoint: string, body: object): Promise<unknown> {
-    const url = `${config.ollamaUrl}${endpoint}`
+  async generateWithUsage(
+    promptText: string,
+    modelOverride?: string
+  ): Promise<Result<LlmResponse, OllamaError>> {
+    const requestBody = {
+      model: modelOverride ?? this.config.ollamaModel,
+      prompt: promptText,
+      stream: false,
+    }
+
+    const httpResult = await this.performOllamaHttpRequest('/api/generate', requestBody)
+    if (!httpResult.ok) return httpResult
+
+    const parseResult = generationResponseSchema.safeParse(httpResult.value.data)
+    if (!parseResult.success) {
+      const paths = zodErrorPaths(parseResult, httpResult.value.rawText)
+      this.diagnosticsWriter.writeFailure({
+        url: `${this.config.ollamaUrl}/api/generate`,
+        errorType: 'zod_error',
+        zodErrorDetails: paths,
+        rawResponse: httpResult.value.rawText,
+      })
+      return err(new OllamaError(`Invalid generate response: ${parseResult.error.message}`))
+    }
+
+    const data = parseResult.data
+    return ok({
+      content: data.response || '',
+      usage: {
+        promptTokens: data.prompt_eval_count || 0,
+        completionTokens: data.eval_count || 0,
+        totalTokens: (data.prompt_eval_count || 0) + (data.eval_count || 0),
+      },
+    })
+  }
+
+  async chat(
+    messages: ChatMessage[],
+    modelOverride?: string
+  ): Promise<Result<LlmResponse, OllamaError>> {
+    const requestBody = {
+      model: modelOverride ?? this.config.ollamaModel,
+      messages,
+      stream: false,
+    }
+
+    const httpResult = await this.performOllamaHttpRequest('/api/chat', requestBody)
+    if (!httpResult.ok) return httpResult
+
+    const parseResult = generationResponseSchema.safeParse(httpResult.value.data)
+    if (!parseResult.success) {
+      const paths = zodErrorPaths(parseResult, httpResult.value.rawText)
+      this.diagnosticsWriter.writeFailure({
+        url: `${this.config.ollamaUrl}/api/chat`,
+        errorType: 'zod_error',
+        zodErrorDetails: paths,
+        rawResponse: httpResult.value.rawText,
+      })
+      return err(new OllamaError(`Invalid chat response: ${parseResult.error.message}`))
+    }
+
+    const data = parseResult.data
+    return ok({
+      content: data.message?.content || '',
+      usage: {
+        promptTokens: data.prompt_eval_count || 0,
+        completionTokens: data.eval_count || 0,
+        totalTokens: (data.prompt_eval_count || 0) + (data.eval_count || 0),
+      },
+    })
+  }
+
+  async validate(): Promise<Result<void, OllamaError>> {
+    logger.info('Validating Ollama configuration...')
+    const embedResult = await this.embed(['ping'])
+    if (!embedResult.ok) return embedResult
+
+    logger.info('Ollama embeddings look good.')
+    return ok(undefined)
+  }
+
+  private async performOllamaHttpRequest(
+    apiEndpoint: string,
+    requestBody: object
+  ): Promise<Result<{ data: unknown; rawText: string }, OllamaError>> {
+    const fullRequestUrl = `${this.config.ollamaUrl}${apiEndpoint}`
 
     try {
-      const response = await fetch(url, {
+      const httpResponse = await fetch(fullRequestUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
+        body: JSON.stringify(requestBody),
+        signal: AbortSignal.timeout(OLLAMA_REQUEST_TIMEOUT_MS),
       })
 
-      if (!response.ok) {
-        let errorBody = ''
-        try {
-          errorBody = await response.text()
-        } catch (_errorReadingResponseBody) {
-          /* oxlint-disable-next-line no-empty */
-        }
-        logger.error(`Ollama HTTP ${response.status}`, { body, errorBody: errorBody.slice(0, 500) })
-        throw new OllamaClient.OllamaError(
-          `Ollama request failed with status ${response.status} – ${errorBody.slice(0, 200)}`
+      const rawText = await httpResponse.text()
+
+      if (!httpResponse.ok) {
+        errorBus.emitError(`Ollama HTTP ${httpResponse.status}`, undefined, {
+          body: requestBody,
+          errorBody: rawText.slice(0, 500),
+        })
+
+        const errorExcerpt = rawText.slice(0, 200)
+        return err(
+          new OllamaError(
+            `Ollama request failed with status ${httpResponse.status} – ${errorExcerpt}`
+          )
         )
       }
 
-      return await response.json()
-    } catch (_error) {
-      if (_error instanceof OllamaClient.OllamaError) throw _error
-      throw new OllamaClient.OllamaError(
-        `Network error while calling Ollama: ${_error instanceof Error ? _error.message : String(_error)}`
-      )
+      let data: unknown
+      try {
+        data = JSON.parse(rawText)
+      } catch {
+        data = rawText
+      }
+
+      return ok({ data, rawText })
+    } catch (error) {
+      return err(new OllamaError(`Ollama request failed: ${errorMessageOf(error)}`))
     }
   }
 
-  private parseEmbeddingsFromResponse(data: unknown): number[][] {
-    const openAiResult = openAiFormatSchema.safeParse(data)
-    if (openAiResult.success) {
-      return openAiResult.data.data.map((item) => item.embedding)
+  private parseEmbeddingsFromResponse(
+    responseData: unknown,
+    rawText: string
+  ): Result<number[][], OllamaError> {
+    const openAiParseResult = openAiFormatSchema.safeParse(responseData)
+    if (openAiParseResult.success && openAiParseResult.data.data) {
+      return ok(openAiParseResult.data.data.map((item) => item.embedding))
     }
 
-    const legacyResult = legacyFormatSchema.safeParse(data)
-    if (legacyResult.success) {
-      return [legacyResult.data.embedding]
+    const legacyParseResult = legacyFormatSchema.safeParse(responseData)
+    if (legacyParseResult.success) {
+      return ok([legacyParseResult.data.embedding])
     }
 
-    throw new OllamaClient.OllamaError('Unexpected response format from Ollama embeddings endpoint')
+    const paths = zodErrorPaths(openAiParseResult, rawText)
+    this.diagnosticsWriter.writeFailure({
+      url: `${this.config.ollamaUrl}/v1/embeddings`,
+      errorType: 'zod_error',
+      zodErrorDetails: paths,
+      rawResponse: rawText,
+    })
+
+    return err(new OllamaError('Unexpected response format from Ollama embeddings endpoint'))
   }
 }
